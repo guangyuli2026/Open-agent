@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import itertools
 import json
 import os
@@ -210,10 +211,8 @@ async def probe_1c_midstream_cancel(client: httpx.AsyncClient, cancel_at_chunks:
         t_cancel = time.perf_counter()
         # <-- BREAKPOINT 3: Deliver cancellation to the in-flight streaming task
         task.cancel()
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await task
-        except asyncio.CancelledError:
-            pass
         abort_ms = (time.perf_counter() - t_cancel) * 1000
 
         pool = getattr(getattr(client, "_transport", None), "_pool", None)

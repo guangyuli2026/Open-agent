@@ -11,7 +11,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class TraceEvent:
-    """Single immutable runtime telemetry event."""
+    """单条不可变运行时观测事件，支持通过 parent_run_id 串联父子 Agent 链路。"""
 
     ts: str
     run_id: str
@@ -20,6 +20,7 @@ class TraceEvent:
     agent: str
     latency_ms: float | None = None
     data: dict[str, Any] = field(default_factory=dict)
+    parent_run_id: str | None = None
 
 
 class JsonlTracer:
@@ -48,6 +49,7 @@ class JsonlTracer:
         agent: str = "",
         latency_ms: float | None = None,
         data: dict[str, Any] | None = None,
+        parent_run_id: str | None = None,
     ) -> TraceEvent:
         """Record an event in memory and immediately flush one JSON line if log_path is set."""
         event = TraceEvent(
@@ -58,6 +60,7 @@ class JsonlTracer:
             agent=agent,
             latency_ms=round(latency_ms, 3) if latency_ms is not None else None,
             data=dict(data) if data else {},
+            parent_run_id=parent_run_id,
         )
         self._events.append(event)
         if self._log_path is not None:

@@ -200,3 +200,62 @@ async def test_midstream_cancel_closes_underlying_http_stream() -> None:
 
     assert len(seen) >= 3
     assert stream_closed is True
+
+
+async def test_stream_preserves_and_replays_extra_content_and_reasoning() -> None:
+    sse_payload = _sse_lines(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "reasoning_content": "checking order first",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_gem_1",
+                                    "extra_content": {"google": {"thought_signature": "sig_xyz"}},
+                                    "function": {"name": "lookup", "arguments": '{"id":"1"}'},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        ]
+    )
+    captured_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=sse_payload, headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider("https://example.test/v1", "sk-test", client=client)
+
+    resp = await assemble_stream_response(
+        provider.stream([Message(role="user", content="check")], [], "gemini-3.5-flash-lite")
+    )
+    assert resp.reasoning_content == "checking order first"
+    assert resp.tool_calls[0].extra_content == {"google": {"thought_signature": "sig_xyz"}}
+
+    # Replay the assistant message on turn 2 and ensure vendor metadata is preserved verbatim.
+    replay_msgs = [
+        Message(role="user", content="check"),
+        Message(
+            role="assistant",
+            content=None,
+            tool_calls=resp.tool_calls,
+            metadata={"reasoning_content": resp.reasoning_content},
+        ),
+        Message(role="tool", name="lookup", tool_call_id="call_gem_1", content="ok"),
+    ]
+    await assemble_stream_response(provider.stream(replay_msgs, [], "gemini-3.5-flash-lite"))
+    await client.aclose()
+
+    turn2_messages = captured_bodies[1]["messages"]
+    assert isinstance(turn2_messages, list)
+    assistant_wire = turn2_messages[1]
+    assert assistant_wire["reasoning_content"] == "checking order first"
+    assert assistant_wire["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "sig_xyz"}}
+

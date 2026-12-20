@@ -1,8 +1,4 @@
-"""Frozen Protocol contracts (10 total) for the Agent Runtime.
-
-This module is frozen after Phase 0; concrete implementations in providers,
-middlewares, storage, sandbox, and core must conform to these protocols.
-"""
+"""核心 Protocol 契约定义（已按 ADR-001 升级：新增 response_format 与 ToolOutputGuardrail）。"""
 
 from __future__ import annotations
 
@@ -41,6 +37,7 @@ class ModelProvider(Protocol):
         model: str,
         *,
         temperature: float = 0.0,
+        response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[ModelChunk]:
         """Yield incremental ModelChunk items; close HTTP stream in finally on cancel."""
         ...
@@ -83,6 +80,21 @@ class ToolGuardrail(Protocol):
         self,
         call: ToolCall,
         spec: ToolSpec,
+        snapshot: RunSnapshot,
+    ) -> GuardrailDecision: ...
+
+
+# 4b. 工具输出级护栏（工具执行后、回填消息前做脱敏/安全校验）
+class ToolOutputGuardrail(Protocol):
+    """在工具执行完成后校验其输出内容，防止敏感泄漏或恶意注入回流上下文。"""
+
+    name: str
+
+    async def check(
+        self,
+        call: ToolCall,
+        spec: ToolSpec,
+        output: str,
         snapshot: RunSnapshot,
     ) -> GuardrailDecision: ...
 

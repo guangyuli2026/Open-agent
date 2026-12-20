@@ -8,7 +8,7 @@
 
 ## 1. 探针 3：Windows 异步 Docker + 超时强杀 + 卷重挂续跑（通过）
 
-脚本：[probe3_async_docker.py](file:///e:/OpenAIagents/scripts/probes/probe3_async_docker.py)
+脚本：[probe3_async_docker.py](../scripts/probes/probe3_async_docker.py)
 
 - **容器冷启动**：Container #1 `425.6 ms`、Container #2 `288.8 ms`。
 - **事件循环零阻塞**：执行 1.2s 容器内命令期间，每 100ms 心跳采集 14 次，`max_gap = 112.2 ms`（接近理论 100ms，完全无阻塞）。
@@ -22,7 +22,7 @@
 
 ## 2. 探针 2：Tokenizer 精度与 Prompt Cache 可观测性（通过）
 
-脚本：[probe2_tokenizer_cache.py](file:///e:/OpenAIagents/scripts/probes/probe2_tokenizer_cache.py)
+脚本：[probe2_tokenizer_cache.py](../scripts/probes/probe2_tokenizer_cache.py)
 
 - `tiktoken.encoding_for_model("gpt-6.2-sol")` 抛出 `KeyError`（未知别名）。
 - 1,924-token 中英代码混合 Prompt 对账：
@@ -38,7 +38,7 @@
 
 ## 3. 探针 1：SSE 流式、ToolCall Delta 与异步取消（部分确认，TTFT 抖动由内网稳定模型覆盖）
 
-脚本：[probe1_stream_cancel.py](file:///e:/OpenAIagents/scripts/probes/probe1_stream_cancel.py)
+脚本：[probe1_stream_cancel.py](../scripts/probes/probe1_stream_cancel.py)
 
 - **1a（流式与 Usage）**：收到 `177` 个文本 chunk，TTFT `9843.0 ms`，Stream span `1201.3 ms`，返回完整 `usage` 块。
 - **1b（流式 `tool_calls` delta）**：收到 `8` 个 delta 事件，正确拼接出 `{"0": {"id": "call_7dd9c7cc934b4b57bb543c498b3ac3df", "name": "sandbox_exec", "arguments": "{\"cmd\":\"echo hello_probe\"}"}}`。

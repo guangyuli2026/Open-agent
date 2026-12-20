@@ -1,9 +1,12 @@
-"""OpenAI-compatible streaming ModelProvider built on httpx.AsyncClient.
+"""基于 `httpx.AsyncClient` 的 OpenAI 兼容流式 `ModelProvider` 实现。
 
-Supports OpenAI, DeepSeek, Qwen, and OpenAI-compatible relay endpoints with:
-  - True SSE streaming for text and tool_calls deltas
-  - Unified cached_tokens parsing (OpenAI prompt_tokens_details & DeepSeek prompt_cache_hit_tokens)
-  - Guaranteed HTTP stream teardown on asyncio.CancelledError without swallowing cancellation
+支持 OpenAI、DeepSeek、Qwen 及标准中转站端点，核心设计不变量：
+  1. 真 SSE 流式解析：增量产出 `text_delta`、`tool_call_delta`、`usage` 与 `done` 分片。
+  2. 跨厂商元数据与缓存字段统一：兼容 OpenAI `prompt_tokens_details.cached_tokens` 与
+     DeepSeek `prompt_cache_hit_tokens`，并在多轮回传时原样透传 `reasoning_content` 与
+     工具级 `extra_content`（如 Gemini `thought_signature`）。
+  3. 取消安全与流回收：依赖 `async with self._client.stream(...)` 在 `asyncio.CancelledError`
+     发生时立即关闭底层 HTTP 流，且绝不吞掉取消异常。
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import httpx
@@ -20,16 +23,48 @@ from src.core.types import Message, ModelChunk, ModelResponse, TokenUsage, ToolC
 
 
 class ProviderHTTPError(RuntimeError):
-    """Raised when the upstream model API returns a non-200 HTTP response."""
+    """上游模型 API 返回非 200 HTTP 状态码时抛出的显式错误。
 
-    def __init__(self, status_code: int, body: str) -> None:
+    Attributes:
+        status_code: HTTP 响应状态码。
+        body: 响应体错误正文。
+        headers: 原始 HTTP 响应头字典副本。
+        retry_after: 大小写不敏感提取的 `Retry-After` 响应头值；缺失时为 `None`。
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        body: str,
+        *,
+        retry_after: str | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """初始化 HTTP 错误对象并保留可选响应头与 `Retry-After` 退避提示。
+
+        Args:
+            status_code: HTTP 响应状态码。
+            body: 响应体错误文本。
+            retry_after: 可选显式传入的 `Retry-After` 头值。
+            headers: 可选原始 HTTP 响应头映射。
+        """
         super().__init__(f"Provider HTTP {status_code}: {body[:400]}")
         self.status_code = status_code
         self.body = body
+        self.headers: dict[str, str] = dict(headers) if headers is not None else {}
+        # 若未显式传入 retry_after，则从 headers 中大小写不敏感提取
+        self.retry_after: str | None = (
+            retry_after
+            if retry_after is not None
+            else next(
+                (v for k, v in self.headers.items() if k.lower() == "retry-after"),
+                None,
+            )
+        )
 
 
 def _serialize_message(msg: Message) -> dict[str, Any]:
-    """Convert internal Message dataclass to OpenAI Chat Completions dict."""
+    """将内部 `Message` 序列化为 OpenAI Chat Completions 请求体，原样透传厂商扩展字段。"""
     payload: dict[str, Any] = {"role": msg.role}
     if msg.content is not None:
         payload["content"] = msg.content
@@ -40,19 +75,27 @@ def _serialize_message(msg: Message) -> dict[str, Any]:
     if msg.tool_call_id:
         payload["tool_call_id"] = msg.tool_call_id
     if msg.tool_calls:
-        payload["tool_calls"] = [
-            {
+        serialized_calls: list[dict[str, Any]] = []
+        for tc in msg.tool_calls:
+            entry: dict[str, Any] = {
                 "id": tc.id,
                 "type": "function",
                 "function": {"name": tc.name, "arguments": tc.arguments_json},
             }
-            for tc in msg.tool_calls
-        ]
+            # 透传厂商工具级扩展字段（如 Gemini thought_signature），防止多轮校验报错
+            if tc.extra_content is not None:
+                entry["extra_content"] = tc.extra_content
+            serialized_calls.append(entry)
+        payload["tool_calls"] = serialized_calls
+    # 透传深度思考链内容（如 DeepSeek/Gemini reasoning_content）以保持多轮推理协议完整
+    reasoning = msg.metadata.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        payload["reasoning_content"] = reasoning
     return payload
 
 
 def _parse_usage(raw_usage: dict[str, Any]) -> TokenUsage:
-    """Normalize OpenAI and DeepSeek usage blocks into TokenUsage."""
+    """将 OpenAI（`prompt_tokens_details.cached_tokens`）与 DeepSeek 缓存统计统一规整为 `TokenUsage`。"""
     prompt_tokens = int(raw_usage.get("prompt_tokens") or 0)
     completion_tokens = int(raw_usage.get("completion_tokens") or 0)
     total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
@@ -80,7 +123,7 @@ def _parse_usage(raw_usage: dict[str, Any]) -> TokenUsage:
 
 
 class OpenAICompatibleProvider:
-    """Streaming Chat Completions client conforming to ModelProvider protocol."""
+    """遵循 `ModelProvider` 协议的流式 Chat Completions 客户端，支持复用外部 `httpx.AsyncClient`。"""
 
     def __init__(
         self,
@@ -94,12 +137,14 @@ class OpenAICompatibleProvider:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._include_usage = include_usage
+        # 仅当客户端由本实例内部创建时，aclose() 才负责关闭，避免误关调用方共享连接池
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_sec, connect=15.0)
         )
 
     async def aclose(self) -> None:
+        """关闭内部持有的 `httpx.AsyncClient` 连接池（外部注入客户端由调用方自行管理）。"""
         if self._owns_client:
             await self._client.aclose()
 
@@ -116,8 +161,9 @@ class OpenAICompatibleProvider:
         model: str,
         *,
         temperature: float = 0.0,
+        response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[ModelChunk]:
-        """Stream ModelChunk events; guarantees stream close when consumer cancels."""
+        """流式请求上游 Chat Completions 接口，消费者取消时确保关闭底层 HTTP 流。"""
         payload: dict[str, Any] = {
             "model": model,
             "messages": [_serialize_message(m) for m in messages],
@@ -128,6 +174,8 @@ class OpenAICompatibleProvider:
             payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = tools
+        if response_format is not None:
+            payload["response_format"] = response_format
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -140,7 +188,10 @@ class OpenAICompatibleProvider:
                 if resp.status_code != 200:
                     raw_err = await resp.aread()
                     raise ProviderHTTPError(
-                        resp.status_code, raw_err.decode("utf-8", errors="replace")
+                        resp.status_code,
+                        raw_err.decode("utf-8", errors="replace"),
+                        retry_after=resp.headers.get("retry-after"),
+                        headers=dict(resp.headers),
                     )
                 async for raw_line in resp.aiter_lines():
                     line = raw_line.strip()
@@ -154,20 +205,30 @@ class OpenAICompatibleProvider:
                     for chunk in self._decode_event(event):
                         yield chunk
         except asyncio.CancelledError:
-            # async with above already exited and closed the response stream; never swallow cancel.
+            # 上方 async with 退出时已关闭底层 HTTP 响应流；严禁吞掉取消信号
             raise
 
     @staticmethod
     def _decode_event(event: dict[str, Any]) -> list[ModelChunk]:
+        """将单条 SSE JSON 事件解码为一个或多个内部 `ModelChunk`（兼容 text/reasoning/tool_calls/usage）。"""
         chunks: list[ModelChunk] = []
         choices = event.get("choices") or []
         if choices:
             delta = choices[0].get("delta") or {}
             text = delta.get("content")
-            if text:
-                chunks.append(ModelChunk(kind="text_delta", text=str(text)))
+            reasoning = delta.get("reasoning_content")
+            if text or reasoning:
+                chunks.append(
+                    ModelChunk(
+                        kind="text_delta",
+                        text=str(text) if text else "",
+                        reasoning_delta=str(reasoning) if reasoning else "",
+                    )
+                )
             for tc in delta.get("tool_calls") or []:
                 fn = tc.get("function") or {}
+                raw_extra = tc.get("extra_content")
+                extra_content = raw_extra if isinstance(raw_extra, dict) else None
                 chunks.append(
                     ModelChunk(
                         kind="tool_call_delta",
@@ -175,6 +236,7 @@ class OpenAICompatibleProvider:
                         tool_call_id=tc.get("id"),
                         tool_name=fn.get("name"),
                         arguments_delta=str(fn.get("arguments") or ""),
+                        extra_content=extra_content,
                     )
                 )
         raw_usage = event.get("usage")
@@ -184,34 +246,44 @@ class OpenAICompatibleProvider:
 
 
 async def assemble_stream_response(chunks: AsyncIterator[ModelChunk]) -> ModelResponse:
-    """Consume a ModelChunk stream into a complete ModelResponse with TTFT timing."""
+    """消费完整 `ModelChunk` 异步流并聚合为 `ModelResponse`（含 TTFT、总耗时与工具分片拼接）。"""
     t0 = time.perf_counter()
     first_chunk_t: float | None = None
     text_parts: list[str] = []
-    tc_slots: dict[int, dict[str, str]] = {}
+    reasoning_parts: list[str] = []
+    # 按 tool_call_index 聚合跨 SSE 帧拆分的工具名称、参数 JSON 与 extra_content
+    tc_slots: dict[int, dict[str, Any]] = {}
     usage = TokenUsage()
 
     async for chunk in chunks:
         if first_chunk_t is None and chunk.kind in ("text_delta", "tool_call_delta"):
             first_chunk_t = time.perf_counter()
         if chunk.kind == "text_delta":
-            text_parts.append(chunk.text)
+            if chunk.text:
+                text_parts.append(chunk.text)
+            if chunk.reasoning_delta:
+                reasoning_parts.append(chunk.reasoning_delta)
         elif chunk.kind == "tool_call_delta":
             idx = chunk.tool_call_index or 0
-            slot = tc_slots.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+            slot = tc_slots.setdefault(
+                idx,
+                {"id": "", "name": "", "arguments": "", "extra_content": None},
+            )
             if chunk.tool_call_id:
                 slot["id"] = chunk.tool_call_id
             if chunk.tool_name:
                 slot["name"] += chunk.tool_name
             if chunk.arguments_delta:
                 slot["arguments"] += chunk.arguments_delta
+            if chunk.extra_content is not None:
+                slot["extra_content"] = chunk.extra_content
         elif chunk.kind == "usage" and chunk.usage is not None:
             usage = chunk.usage
 
     tool_calls: list[ToolCall] = []
     for idx in sorted(tc_slots):
         slot = tc_slots[idx]
-        raw_args = slot["arguments"] or "{}"
+        raw_args = str(slot["arguments"] or "{}")
         parsed_args: dict[str, Any]
         try:
             decoded = json.loads(raw_args)
@@ -220,10 +292,11 @@ async def assemble_stream_response(chunks: AsyncIterator[ModelChunk]) -> ModelRe
             parsed_args = {"_parse_error": raw_args}
         tool_calls.append(
             ToolCall(
-                id=slot["id"] or f"call_{idx}",
-                name=slot["name"],
+                id=str(slot["id"] or f"call_{idx}"),
+                name=str(slot["name"]),
                 arguments_json=raw_args,
                 arguments=parsed_args,
+                extra_content=slot["extra_content"],
             )
         )
 
@@ -237,4 +310,5 @@ async def assemble_stream_response(chunks: AsyncIterator[ModelChunk]) -> ModelRe
         finish_reason=finish_reason,
         ttft_ms=ttft_ms,
         total_ms=(now - t0) * 1000,
+        reasoning_content="".join(reasoning_parts) or None,
     )
