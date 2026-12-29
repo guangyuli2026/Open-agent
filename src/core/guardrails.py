@@ -373,7 +373,7 @@ def input_guardrail(
         raise UserError(f"Invalid input guardrail mode {mode!r}; expected 'parallel' or 'blocking'.")
 
     def _decorate(fn: InputGuardrailFn) -> FunctionInputGuardrail:
-        resolved_name = name or getattr(fn, "__name__", "unnamed_guardrail")
+        resolved_name: str = name or str(getattr(fn, "__name__", None) or "unnamed_guardrail")
         return FunctionInputGuardrail(func=fn, name=resolved_name, mode=mode)
 
     if func is not None:
@@ -408,7 +408,7 @@ def output_guardrail(
     """
 
     def _decorate(fn: OutputGuardrailFn) -> FunctionOutputGuardrail:
-        resolved_name = name or getattr(fn, "__name__", "unnamed_guardrail")
+        resolved_name: str = name or str(getattr(fn, "__name__", None) or "unnamed_guardrail")
         return FunctionOutputGuardrail(func=fn, name=resolved_name)
 
     if func is not None:
@@ -443,7 +443,7 @@ def tool_input_guardrail(
     """
 
     def _decorate(fn: ToolGuardrailFn) -> FunctionToolGuardrail:
-        resolved_name = name or getattr(fn, "__name__", "unnamed_guardrail")
+        resolved_name: str = name or str(getattr(fn, "__name__", None) or "unnamed_guardrail")
         return FunctionToolGuardrail(func=fn, name=resolved_name)
 
     if func is not None:
@@ -478,7 +478,7 @@ def tool_output_guardrail(
     """
 
     def _decorate(fn: ToolOutputGuardrailFn) -> FunctionToolOutputGuardrail:
-        resolved_name = name or getattr(fn, "__name__", "unnamed_guardrail")
+        resolved_name: str = name or str(getattr(fn, "__name__", None) or "unnamed_guardrail")
         return FunctionToolOutputGuardrail(func=fn, name=resolved_name)
 
     if func is not None:

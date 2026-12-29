@@ -22,7 +22,7 @@ from src.providers.openai_compat import OpenAICompatibleProvider
 load_dotenv()
 
 
-@function_tool(risk="read_only", idempotency="idempotent")
+@function_tool(risk="read_only", idempotency="idempotent")#idempotent幂等 = 做 1 次和做 100 次，结果一模一样，没有额外副作用。
 def get_order_status(ctx: TurnContext, order_id: str) -> dict[str, str]:
     """Query the current status of a customer order.
 
@@ -38,7 +38,7 @@ async def main() -> None:
     api_key = os.environ["OPENAI_API_KEY"]
     model = os.getenv("DEFAULT_MODEL", "gpt-6.2-sol")
 
-    refund_agent = Agent(
+    refund_agent = Agent(#退款专员
         name="RefundSpecialist",
         instructions=(
             "You are a concise refund specialist. Acknowledge the order details already "
@@ -48,7 +48,7 @@ async def main() -> None:
         handoff_description="Handles customer refund approvals after order lookup.",
     )
 
-    triage_agent = Agent(
+    triage_agent = Agent(#前台客服
         name="TriageAgent",
         instructions=(
             "You are a support triage assistant. First call `get_order_status` for the user's "
@@ -58,12 +58,11 @@ async def main() -> None:
         tools=[get_order_status],
         handoffs=[handoff(refund_agent, input_filter=remove_all_tools)],
     )
-
+    
     trace_path = Path(".runtime_data/examples/stage1_trace.jsonl")
-    tracer = JsonlTracer(log_path=trace_path)
-
-    async with OpenAICompatibleProvider(base_url=base_url, api_key=api_key) as provider:
-        runner = Runner(provider, tracer=tracer)
+    tracer = JsonlTracer(log_path=trace_path)#黑匣子
+    async with OpenAICompatibleProvider(base_url=base_url, api_key=api_key) as provider:#异步 HTTP连接
+        runner = Runner(provider, tracer=tracer)#记录
         stream = runner.run_streamed(
             triage_agent,
             "My order ORD-1001 arrived damaged. Please check its status and issue a refund.",
@@ -71,7 +70,7 @@ async def main() -> None:
         )
 
         print("=== Live Stream Events ===")
-        async for ev in stream.stream_events():
+        async for ev in stream.stream_events():#展示给前端
             if ev.kind == "turn_start":
                 print(f"\n[Turn {ev.turn_index} | Agent={ev.agent}] ", end="", flush=True)
             elif ev.kind == "text_delta":

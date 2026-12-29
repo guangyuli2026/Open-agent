@@ -203,14 +203,14 @@ def build_function_schema(
     Raises:
         UserError: 函数包含 `*args` / `**kwargs` 或严格 Schema 规整失败时抛出。
     """
-    sig = inspect.signature(func)
-    doc = parse_func_docstring(func)
-    hints = _resolve_type_hints(func)
+    sig = inspect.signature(func)#获取函数签名,参数默认值
+    doc = parse_func_docstring(func)#解析函数注释
+    hints = _resolve_type_hints(func)#把标的参数类型变成真正的python对象
 
     tool_name = name_override or func.__name__
     description = description_override if description_override is not None else doc.description
 
-    # 识别并剥离首参 TurnContext：该参数由 Runner 注入，绝不暴露给 LLM
+    # 识别并剥离首参 TurnContext：该参数由 Runner 注入，绝不暴露给 LLM，看成内部档案，防作弊、保安全（最核心）
     params = list(sig.parameters.items())
     takes_context = False
     if params:
@@ -221,7 +221,7 @@ def build_function_schema(
             params = params[1:]
 
     fields: dict[str, Any] = {}
-    for param_name, param in params:
+    for param_name, param in params:#把拿到的参数默认值、注释、类型变成pydantic的字段
         if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
             raise UserError(
                 f"Tool '{tool_name}' uses *{param_name} / **{param_name}, "
@@ -288,7 +288,7 @@ def to_openai_tool_schema(spec: ToolSpec, *, include_strict: bool = False) -> di
 
 
 @overload
-def function_tool(func: Callable[..., Any]) -> ToolSpec: ...
+def function_tool(func: Callable[..., Any]) -> ToolSpec: ...#Callable[..., Any]任意函数
 
 
 @overload
@@ -308,7 +308,7 @@ def function_tool(
     name: str | None = None,
     description: str | None = None,
     risk: ToolRisk = "read_only",
-    idempotency: ToolIdempotency = "idempotent",
+    idempotency: ToolIdempotency = "idempotent",#幂等性
     strict_json_schema: bool = True,
 ) -> ToolSpec | Callable[[Callable[..., Any]], ToolSpec]:
     """将同步或异步 Python 函数装饰为带强类型校验的 `ToolSpec`。
@@ -319,7 +319,7 @@ def function_tool(
     """
 
     def _decorate(fn: Callable[..., Any]) -> ToolSpec:
-        schema = build_function_schema(
+        schema = build_function_schema(#函数说明
             fn,
             name_override=name,
             description_override=description,
@@ -328,12 +328,12 @@ def function_tool(
         is_async = inspect.iscoroutinefunction(fn)
 
         async def _handler(raw_args: dict[str, Any], ctx: TurnContext) -> str:
-            if "_parse_error" in raw_args:
+            if "_parse_error" in raw_args:#检查JSON格式
                 raise ModelBehaviorError(
                     f"Malformed JSON arguments for tool '{schema.name}': {raw_args['_parse_error']}"
                 )
             try:
-                validated = schema.params_model.model_validate(raw_args)
+                validated = schema.params_model.model_validate(raw_args)#检查参数类型
             except ValidationError as exc:
                 raise ModelBehaviorError(
                     f"Invalid arguments for tool '{schema.name}': {exc.errors()}"
@@ -343,7 +343,7 @@ def function_tool(
             if schema.takes_context:
                 pos_args = [ctx, *pos_args]
 
-            result = await fn(*pos_args, **kw_args) if is_async else fn(*pos_args, **kw_args)
+            result = await fn(*pos_args, **kw_args) if is_async else fn(*pos_args, **kw_args)#执行Fn
             return serialize_tool_output(result)
 
         return ToolSpec(

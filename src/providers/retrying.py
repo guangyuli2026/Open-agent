@@ -186,7 +186,7 @@ class RetryingModelProvider:
             if retry_after_sec is not None:
                 return min(self._max_delay_sec, max(0.0, retry_after_sec))
 
-        exp_delay = min(self._max_delay_sec, self._base_delay_sec * (2**attempt))
+        exp_delay = float(min(self._max_delay_sec, self._base_delay_sec * (2**attempt)))
         if self._jitter_ratio == 0.0:
             return exp_delay
         jitter = exp_delay * self._jitter_ratio * (2.0 * self._rng() - 1.0)

@@ -261,9 +261,9 @@ class StreamEvent:
 class TurnContext:
     """单轮执行上下文信封，在 Middleware、Guardrail 与工具函数之间传递。"""
 
-    snapshot: RunSnapshot
-    agent: Agent
-    config: RunConfig
+    snapshot: RunSnapshot#运行快照、对话历史
+    agent: Agent#agent实例
+    config: RunConfig#本次运行配置
     last_compact_turn: int = -999  # 与 snapshot.last_compact_turn 保持双向同步
     user_context: Any = None  # 透传给工具的业务依赖对象（不发给 LLM）
     cancel_event: asyncio.Event | None = None  # 外部/本轮协作式取消信号
