@@ -23,7 +23,27 @@ from typing import Any
 
 import httpx
 
-from src.mcp.types import MCPError, StdioServerParams, StreamableHttpServerParams
+from src.mcp.types import (
+    DEFAULT_STDIO_ENV_ALLOWLIST,
+    MCPError,
+    StdioServerParams,
+    StreamableHttpServerParams,
+)
+
+
+def _build_stdio_env(params: StdioServerParams) -> dict[str, str]:
+    """按安全白名单构造 stdio 子进程环境变量，防止默认泄露宿主机密钥。"""
+    if params.inherit_env:
+        env = dict(os.environ)
+    else:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() in DEFAULT_STDIO_ENV_ALLOWLIST
+        }
+    if params.env is not None:
+        env.update(params.env)
+    return env
 
 
 def _is_matching_req_id(msg_id: object, req_id: int) -> bool:
@@ -238,10 +258,8 @@ class StdioTransport(MCPTransport):
         if self._started:
             return
 
-        # 合并 os.environ 保留 Windows 必需的 PATH / SYSTEMROOT / COMSPEC 等基础环境变量
-        merged_env = (
-            {**os.environ, **self._params.env} if self._params.env is not None else None
-        )
+        # 默认仅继承安全系统环境变量白名单，防止宿主机 API Key / DB 密钥泄露给子进程
+        merged_env = _build_stdio_env(self._params)
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._params.command,

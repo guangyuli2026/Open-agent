@@ -22,7 +22,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import stat
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -206,6 +208,7 @@ class FileOffloadStore:
         preview_max_chars: int = 800,
         max_slice_limit: int = 500,
         max_slice_chars: int = 16_000,
+        max_raw_bytes: int | None = 10 * 1024 * 1024,
     ) -> None:
         """初始化本地文件系统 Offload 存储。
 
@@ -217,6 +220,7 @@ class FileOffloadStore:
             preview_max_chars: 预览字符上限，须 `> 0`。
             max_slice_limit: 单页切片行数硬上限，须 `> 0`。
             max_slice_chars: 单页切片字符数硬上限，须 `> 0`。
+            max_raw_bytes: 单条落盘原始输出的最大 UTF-8 字节上限（超限自动头尾截断，`None` 不限）。
 
         Raises:
             ValueError: 任一数值边界配置非法或 `base_dir` 为空时抛出。
@@ -230,10 +234,11 @@ class FileOffloadStore:
             or preview_max_chars <= 0
             or max_slice_limit <= 0
             or max_slice_chars <= 0
+            or (max_raw_bytes is not None and max_raw_bytes <= 0)
         ):
             raise ValueError(
                 "Invalid FileOffloadStore limits: preview_head_lines/preview_tail_lines must be >= 0, "
-                "and preview_max_chars/max_slice_limit/max_slice_chars must be > 0."
+                "and preview_max_chars/max_slice_limit/max_slice_chars/max_raw_bytes must be > 0."
             )
 
         self._base_dir: Path = Path(base_dir)
@@ -245,6 +250,7 @@ class FileOffloadStore:
         self._preview_max_chars: int = preview_max_chars
         self._max_slice_limit: int = max_slice_limit
         self._max_slice_chars: int = max_slice_chars
+        self._max_raw_bytes: int | None = max_raw_bytes
 
     @property
     def base_dir(self) -> Path:
@@ -401,6 +407,24 @@ class FileOffloadStore:
         self._ensure_safe_dir(run_dir, parents=False)
         self._ensure_safe_dir(offloads_dir, parents=False)
 
+        # 若配置 max_raw_bytes 且原始字节超限，则按 UTF-8 字节安全头尾截断后再落盘
+        raw_bytes = raw_output.encode("utf-8")
+        if self._max_raw_bytes is not None and len(raw_bytes) > self._max_raw_bytes:
+            marker_bytes = f"\n... [offload truncated: exceeded {self._max_raw_bytes} bytes] ...\n".encode()
+            if self._max_raw_bytes <= len(marker_bytes):
+                raw_bytes = raw_bytes[: self._max_raw_bytes]
+            else:
+                budget = self._max_raw_bytes - len(marker_bytes)
+                head_b = (budget + 1) // 2
+                tail_b = budget - head_b
+                head_str = raw_bytes[:head_b].decode("utf-8", errors="ignore")
+                tail_str = raw_bytes[-tail_b:].decode("utf-8", errors="ignore") if tail_b > 0 else ""
+                raw_output = f"{head_str}{marker_bytes.decode('utf-8')}{tail_str}"
+                raw_bytes = raw_output.encode("utf-8")
+            if len(raw_bytes) > self._max_raw_bytes:
+                raw_output = raw_bytes[: self._max_raw_bytes].decode("utf-8", errors="ignore")
+                raw_bytes = raw_output.encode("utf-8")
+
         # 同目录临时文件原子写入 + os.replace 切换，防止并发读者看到半截文件
         tmp_path = offloads_dir / f".{ref_id}.tmp"
         if _is_forbidden_link(tmp_path):
@@ -420,7 +444,7 @@ class FileOffloadStore:
             raise
 
         lines = raw_output.splitlines()
-        byte_size = len(raw_output.encode("utf-8"))
+        byte_size = len(raw_bytes)
         token_count = self._token_counter.count_text(raw_output)
         preview = self._build_preview(lines)
 
@@ -451,6 +475,67 @@ class FileOffloadStore:
         safe_run_id = validate_offload_id(run_id, kind="run_id")
         ref_id = _build_safe_ref_id(tool_call_id)
         return await asyncio.to_thread(self._put_sync, safe_run_id, tool_call_id, ref_id, raw_output)
+
+    def _delete_run_sync(self, run_id: str) -> bool:
+        safe_run_id = validate_offload_id(run_id, kind="run_id")
+        if _is_forbidden_link(self._base_dir):
+            raise OffloadPathError(
+                f"Offload base_dir must not be a symlink or junction: '{self._base_dir}'."
+            )
+        base_root = self._base_dir.resolve(strict=False)
+        run_dir = base_root / safe_run_id
+        if _is_forbidden_link(run_dir):
+            raise OffloadPathError(f"Offload run directory must not be a symlink: '{run_dir}'.")
+        if not run_dir.exists():
+            return False
+        resolved_run = run_dir.resolve(strict=False)
+        if not resolved_run.is_relative_to(base_root) or resolved_run == base_root:
+            raise OffloadPathError(f"Refusing to delete path outside base_dir: '{run_dir}'.")
+        shutil.rmtree(resolved_run)
+        return True
+
+    async def delete_run(self, run_id: str) -> bool:
+        """安全删除指定 `run_id` 命名空间下的全部 Offload 产物。"""
+        return await asyncio.to_thread(self._delete_run_sync, run_id)
+
+    def _cleanup_expired_sync(self, max_age_sec: float, current_ts: float) -> list[str]:
+        if _is_forbidden_link(self._base_dir):
+            raise OffloadPathError(
+                f"Offload base_dir must not be a symlink or junction: '{self._base_dir}'."
+            )
+        if not self._base_dir.exists():
+            return []
+        base_root = self._base_dir.resolve(strict=False)
+        deleted: list[str] = []
+        for entry in base_root.iterdir():
+            if _is_forbidden_link(entry) or not entry.is_dir():
+                continue
+            try:
+                safe_name = validate_offload_id(entry.name, kind="run_id")
+            except OffloadPathError:
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if (current_ts - mtime) >= max_age_sec:
+                resolved_entry = entry.resolve(strict=False)
+                if resolved_entry.is_relative_to(base_root) and resolved_entry != base_root:
+                    shutil.rmtree(resolved_entry)
+                    deleted.append(safe_name)
+        return deleted
+
+    async def cleanup_expired(
+        self,
+        max_age_sec: float,
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """清理 mtime 距今不小于 `max_age_sec` 的过期运行 Offload 目录。"""
+        if max_age_sec < 0:
+            raise ValueError(f"max_age_sec must be >= 0, got {max_age_sec}.")
+        current_ts = time.time() if now is None else float(now)
+        return await asyncio.to_thread(self._cleanup_expired_sync, max_age_sec, current_ts)
 
     def _read_slice_sync(
         self,
@@ -722,7 +807,10 @@ class OffloadMiddleware(BaseMiddleware):
             return raw_output
 
         counter = self._get_token_counter(ctx.agent.model)
-        raw_tokens = counter.count_text(raw_output)
+        if len(raw_output) >= 4096:
+            raw_tokens = await asyncio.to_thread(counter.count_text, raw_output)
+        else:
+            raw_tokens = counter.count_text(raw_output)
         if raw_tokens <= threshold:
             return raw_output
 

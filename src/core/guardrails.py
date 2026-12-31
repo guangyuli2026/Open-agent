@@ -80,6 +80,26 @@ DEFAULT_DANGEROUS_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # read_only / write_local 工具中仅针对命令类参数键名执行高危 Shell 正则检查
 _COMMAND_ARG_KEYS: frozenset[str] = frozenset({"cmd", "command", "shell", "script"})
+# write_local / destructive 写路径保护优先检查的路径类参数键名与需跳过的正文键名
+_PATH_ARG_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "rel_path",
+        "file_path",
+        "filepath",
+        "target",
+        "dest",
+        "destination",
+        "dir",
+        "directory",
+        "output_path",
+        "filename",
+        "file",
+    }
+)
+_CONTENT_ARG_KEYS: frozenset[str] = frozenset(
+    {"content", "body", "text", "data", "message", "payload"}
+)
 # 折叠连续斜杠的正则（修正 posixpath.normpath 保留开头双斜杠 '//' 的 POSIX 特例）
 _MULTI_SLASH_RE: re.Pattern[str] = re.compile(r"/+")
 # Shell 语句分隔符集合，用于将复合命令拆分为独立子命令进行分析
@@ -560,6 +580,31 @@ def _iter_command_strings(obj: Any) -> Iterator[str]:
             yield from _iter_command_strings(item)
 
 
+def _iter_path_strings(obj: Any) -> Iterator[str]:
+    """精准提取路径类参数键对应的字符串值，避免将写文件正文误判为目标路径。"""
+    if isinstance(obj, Mapping):
+        has_path_key = any(
+            isinstance(key, str) and key.lower() in _PATH_ARG_KEYS for key in obj
+        )
+        for key, value in obj.items():
+            key_lower = key.lower() if isinstance(key, str) else ""
+            if has_path_key:
+                if key_lower in _PATH_ARG_KEYS:
+                    yield from _iter_strings(value)
+                elif isinstance(value, (Mapping, list, tuple)):
+                    yield from _iter_path_strings(value)
+            else:
+                if key_lower in _CONTENT_ARG_KEYS:
+                    continue
+                if isinstance(value, str):
+                    yield value
+                elif isinstance(value, (Mapping, list, tuple)):
+                    yield from _iter_path_strings(value)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_path_strings(item)
+
+
 def _match_readonly_root(candidate: str, readonly_paths: tuple[str, ...]) -> str | None:
     """检查单个路径候选是否落入任意受保护只读根目录，命中则返回该根目录。
 
@@ -897,7 +942,7 @@ class RiskTieredToolGuardrail:
         # 2. 只读挂载路径写保护（硬红线，覆盖结构化写工具与 Shell 写动作，不误伤只读读取）
         if self._readonly_paths:
             if spec.risk in ("write_local", "destructive"):
-                for text in _iter_strings(call.arguments):
+                for text in _iter_path_strings(call.arguments):
                     ro_hit = _match_readonly_root(text, self._readonly_paths)
                     if ro_hit is not None:
                         return GuardrailDecision(

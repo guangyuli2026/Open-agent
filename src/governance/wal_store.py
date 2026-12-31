@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import sqlite3
 from collections.abc import Callable
@@ -402,8 +403,10 @@ class SqliteSessionStore:
         _db_path: SQLite 数据库文件路径字符串（或 `":memory:"`）。
         _busy_timeout_ms: SQLite 锁等待超时时间（毫秒）。
         _synchronous: `PRAGMA synchronous` 落盘策略（`"NORMAL"` 或 `"FULL"`）。
-        _lock: 实例级异步互斥锁，保证同一时刻最多仅有一个工作线程操作底层连接。
-        _conn: 惰性打开的底层单连接对象（`check_same_thread=False`）。
+        _secure_delete: 是否启用 `PRAGMA secure_delete=ON` 擦除删除/覆写后的旧页残留。
+        _executor: 惰性创建的单线程常驻执行器，确保连接全程仅在固定 OS 线程内访问。
+        _close_lock: 保护 `aclose()` 幂等关闭流程的异步互斥锁。
+        _conn: 惰性打开的底层单连接对象（`check_same_thread=True`）。
         _schema_ready: 当前连接是否已完成幂等建表。
         _closed: 存储实例是否已关闭；关闭后拒绝一切读写操作。
     """
@@ -414,6 +417,7 @@ class SqliteSessionStore:
         *,
         busy_timeout_ms: int = 5_000,
         synchronous: Literal["NORMAL", "FULL"] = "NORMAL",
+        secure_delete: bool = True,
     ) -> None:
         """初始化 SQLite 会话持久化存储（延迟至首次读写或 `init_schema()` 打开连接）。
 
@@ -421,6 +425,7 @@ class SqliteSessionStore:
             db_path: SQLite 数据库文件路径或 `":memory:"`。
             busy_timeout_ms: SQLite `PRAGMA busy_timeout` 毫秒数（须 `>= 0`）。
             synchronous: `PRAGMA synchronous` 模式，仅允许 `"NORMAL"` 或 `"FULL"`。
+            secure_delete: 是否启用 `PRAGMA secure_delete=ON` 擦除已删/覆写页数据（默认 `True`）。
 
         Raises:
             ValueError: `busy_timeout_ms < 0` 或 `synchronous` 不在允许范围内时抛出。
@@ -433,7 +438,9 @@ class SqliteSessionStore:
         self._db_path: str = str(db_path)
         self._busy_timeout_ms: int = busy_timeout_ms
         self._synchronous: Literal["NORMAL", "FULL"] = synchronous
-        self._lock: asyncio.Lock = asyncio.Lock()
+        self._secure_delete: bool = secure_delete
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._close_lock: asyncio.Lock = asyncio.Lock()
         self._conn: sqlite3.Connection | None = None
         self._schema_ready: bool = False
         self._closed: bool = False
@@ -461,32 +468,56 @@ class SqliteSessionStore:
         """退出异步上下文时可靠关闭 SQLite 连接（确保 Windows 下释放文件句柄）。"""
         await self.aclose()
 
+    def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        """惰性创建单线程常驻执行器，避免未打开连接的实例残留后台线程。"""
+        if self._executor is None:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="wal-sqlite",
+            )
+        return self._executor
+
+    def _close_sync(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._schema_ready = False
+        if conn is not None:
+            conn.close()
+
     async def aclose(self) -> None:
-        """幂等关闭底层 SQLite 连接；重复调用无副作用。"""
-        async with self._lock:
-            conn = self._conn
-            self._conn = None
-            self._schema_ready = False
+        """幂等排空在途队列、在同一工作线程关闭 SQLite 连接并回收执行器线程。"""
+        async with self._close_lock:
             self._closed = True
-            if conn is not None:
-                await asyncio.to_thread(conn.close)
+            executor = self._executor
+            self._executor = None
+            if executor is None:
+                self._conn = None
+                self._schema_ready = False
+                return
+            loop = asyncio.get_running_loop()
+            try:
+                await asyncio.shield(loop.run_in_executor(executor, self._close_sync))
+            finally:
+                executor.shutdown(wait=True)
 
     def _ensure_ready_sync(self, *, force_schema: bool = False) -> sqlite3.Connection:
-        """在受锁保护的工作线程内惰性打开连接、设置 PRAGMA 并幂等初始化表结构。"""
+        """在受锁保护的单线程执行器内惰性打开连接、设置 PRAGMA 并幂等初始化表结构。"""
         if self._conn is None:
             if self._db_path != ":memory:":
                 Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(
                 self._db_path,
                 timeout=self._busy_timeout_ms / 1000.0,
-                check_same_thread=False,
+                check_same_thread=True,
             )
             conn.row_factory = sqlite3.Row
-            # 打开连接后立即启用 WAL、锁等待超时、外键约束与同步级别
+            # 打开连接后立即启用 WAL、锁等待超时、外键约束、同步级别与安全删除
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute(f"PRAGMA synchronous={self._synchronous};")
+            if self._secure_delete:
+                conn.execute("PRAGMA secure_delete=ON;")
             self._conn = conn
 
         if force_schema or not self._schema_ready:
@@ -497,16 +528,24 @@ class SqliteSessionStore:
         return self._conn
 
     async def _run_serialized(self, fn: Callable[..., _T], *args: Any) -> _T:
-        """在实例级 `asyncio.Lock` 保护下将同步 SQLite 操作卸载至线程池执行。"""
-        async with self._lock:
+        """将同步 SQLite 操作提交至单线程常驻执行器，从根源消除取消导致的跨线程连接竞态。"""
+        if self._closed:
+            raise SessionStoreError("SqliteSessionStore is already closed.")
+        executor = self._get_executor()
+        loop = asyncio.get_running_loop()
+
+        def _worker() -> _T:
+            # 二次检查：防止外层取消后排队中的任务在 aclose() 置位后仍触碰连接
             if self._closed:
                 raise SessionStoreError("SqliteSessionStore is already closed.")
-            try:
-                return await asyncio.to_thread(fn, *args)
-            except SessionStoreError:
-                raise
-            except sqlite3.Error as exc:
-                raise SessionStoreError(f"SQLite operation failed: {exc}") from exc
+            return fn(*args)
+
+        try:
+            return await loop.run_in_executor(executor, _worker)
+        except SessionStoreError:
+            raise
+        except sqlite3.Error as exc:
+            raise SessionStoreError(f"SQLite operation failed: {exc}") from exc
 
     # ---- SessionStore Protocol 必需方法 ----
 
@@ -604,6 +643,91 @@ class SqliteSessionStore:
     async def record_tool_pending(self, record: ToolExecutionRecord) -> None:
         """在工具执行前以 Upsert 方式写入（或重置为）WAL 记录。"""
         await self._run_serialized(self._record_tool_pending_sync, record)
+
+    def _try_claim_tool_pending_sync(
+        self,
+        record: ToolExecutionRecord,
+        allow_overwrite_states: tuple[ToolExecState, ...],
+    ) -> bool:
+        conn = self._ensure_ready_sync()
+        now = _utc_now_iso()
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO tool_executions (
+                    execution_key, run_id, turn_index, tool_call_id, tool_name,
+                    args_json, idempotency, state, result_text, offload_ref_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.execution_key,
+                    record.run_id,
+                    record.turn_index,
+                    record.tool_call_id,
+                    record.tool_name,
+                    record.args_json,
+                    record.idempotency,
+                    record.state,
+                    record.result_text,
+                    record.offload_ref_id,
+                    now,
+                    now,
+                ),
+            )
+            if cursor.rowcount == 1:
+                return True
+            if not allow_overwrite_states:
+                return False
+            placeholders = ", ".join("?" for _ in allow_overwrite_states)
+            upd = conn.execute(
+                f"""
+                UPDATE tool_executions
+                SET run_id = ?,
+                    turn_index = ?,
+                    tool_call_id = ?,
+                    tool_name = ?,
+                    args_json = ?,
+                    idempotency = ?,
+                    state = ?,
+                    result_text = ?,
+                    offload_ref_id = ?,
+                    updated_at = ?
+                WHERE execution_key = ? AND state IN ({placeholders})
+                """,
+                (
+                    record.run_id,
+                    record.turn_index,
+                    record.tool_call_id,
+                    record.tool_name,
+                    record.args_json,
+                    record.idempotency,
+                    record.state,
+                    record.result_text,
+                    record.offload_ref_id,
+                    now,
+                    record.execution_key,
+                    *allow_overwrite_states,
+                ),
+            )
+            return upd.rowcount == 1
+
+    async def try_claim_tool_pending(
+        self,
+        record: ToolExecutionRecord,
+        *,
+        allow_overwrite_states: tuple[ToolExecState, ...] = ("UNCERTAIN",),
+    ) -> bool:
+        """原子条件抢占 WAL 工具执行权（首次写入或仅覆盖指定来源状态）。
+
+        Returns:
+            `True` 表示当前调用方成功抢占执行权；`False` 表示记录已被其他并发请求抢占或已进入终态。
+        """
+        return await self._run_serialized(
+            self._try_claim_tool_pending_sync,
+            record,
+            allow_overwrite_states,
+        )
 
     def _update_tool_state_sync(
         self,
@@ -735,3 +859,28 @@ class SqliteSessionStore:
     async def list_snapshots(self, run_id: str) -> list[RunSnapshot]:
         """按落盘顺序（`seq ASC`）返回指定 `run_id` 的全部历史检查点快照。"""
         return await self._run_serialized(self._list_snapshots_sync, run_id)
+
+    def _prune_snapshots_sync(self, run_id: str, keep_latest: int) -> int:
+        conn = self._ensure_ready_sync()
+        with conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM run_snapshots
+                WHERE run_id = ?
+                  AND seq NOT IN (
+                      SELECT seq
+                      FROM run_snapshots
+                      WHERE run_id = ?
+                      ORDER BY turn_count DESC, seq DESC
+                      LIMIT ?
+                  )
+                """,
+                (run_id, run_id, keep_latest),
+            )
+            return int(cursor.rowcount or 0)
+
+    async def prune_snapshots(self, run_id: str, *, keep_latest: int = 1) -> int:
+        """按 `(turn_count DESC, seq DESC)` 裁剪旧检查点快照，仅保留最新 `keep_latest` 条。"""
+        if keep_latest < 1:
+            raise ValueError(f"keep_latest must be >= 1, got {keep_latest}.")
+        return await self._run_serialized(self._prune_snapshots_sync, run_id, keep_latest)

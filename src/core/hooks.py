@@ -21,8 +21,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from src.core.exceptions import DoomLoopDetected, TokenBudgetExceeded
 from src.core.protocols import Middleware
@@ -282,6 +283,7 @@ class _DoomLoopState:
     last_signature: tuple[str, str] | None = None
     consecutive_same_calls: int = 0
     consecutive_errors: int = 0
+    recent_signatures: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=12))
 
 
 def _canonicalize_args(call: ToolCall) -> str:
@@ -378,6 +380,27 @@ class DoomLoopMiddleware(BaseMiddleware):
                 f"Doom loop detected: tool '{call.name}' called {state.consecutive_same_calls} "
                 f"consecutive times with identical arguments (threshold={threshold})."
             )
+
+        state.recent_signatures.append(signature)
+        if threshold >= 2:
+            history = list(state.recent_signatures)
+            for period in (2, 3):
+                needed = period * threshold
+                if len(history) < needed:
+                    continue
+                tail = history[-needed:]
+                first_cycle = tail[:period]
+                # 排除段内全相同的序列（已由周期 1 连续重复规则负责）
+                if len(set(first_cycle)) <= 1:
+                    continue
+                if all(
+                    tail[idx * period : (idx + 1) * period] == first_cycle
+                    for idx in range(1, threshold)
+                ):
+                    raise DoomLoopDetected(
+                        f"Doom loop detected: repeating {period}-step tool call oscillation "
+                        f"detected ({threshold} cycles ending at '{call.name}')."
+                    )
         return call
 
     async def after_tool(self, ctx: TurnContext, call: ToolCall, raw_output: str) -> str:

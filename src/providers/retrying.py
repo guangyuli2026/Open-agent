@@ -22,11 +22,12 @@ import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
 from src.core.protocols import ModelProvider
+from src.core.trace import JsonlTracer
 from src.core.types import Message, ModelChunk
 from src.providers.openai_compat import ProviderHTTPError
 
@@ -104,6 +105,7 @@ class RetryingModelProvider:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: Callable[[], float] = random.random,
         on_retry: RetryCallback | None = None,
+        tracer: JsonlTracer | None = None,
     ) -> None:
         """初始化重试装饰器并校验退避参数边界。
 
@@ -139,6 +141,7 @@ class RetryingModelProvider:
         self._sleep_fn = sleep_fn
         self._rng = rng
         self._on_retry = on_retry
+        self._tracer = tracer
 
     async def aclose(self) -> None:
         """若被装饰 Provider 提供 `aclose()`，则向上代理关闭底层连接池。"""
@@ -169,7 +172,10 @@ class RetryingModelProvider:
             return False
         if isinstance(exc, ProviderHTTPError):
             return exc.status_code in self._retryable_status_codes
-        return isinstance(exc, (httpx.TimeoutException, httpx.NetworkError))
+        return isinstance(
+            exc,
+            (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError),
+        )
 
     def _compute_delay(self, attempt: int, exc: BaseException) -> float:
         """计算下一次重试前的退避时长（优先采纳受 `max_delay_sec` 夹紧的 `Retry-After`）。
@@ -200,6 +206,7 @@ class RetryingModelProvider:
         *,
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[ModelChunk]:
         """流式调用底层 `ModelProvider`，仅在未产出有效载荷前对可重试故障执行退避重试。
 
@@ -225,13 +232,23 @@ class RetryingModelProvider:
             inner_stream: AsyncIterator[ModelChunk] | None = None
             retry_exc: Exception | None = None
             try:
-                inner_stream = self._inner.stream(
-                    messages,
-                    tools,
-                    model,
-                    temperature=temperature,
-                    response_format=response_format,
-                )
+                if max_tokens is not None:
+                    inner_stream = cast(Any, self._inner).stream(
+                        messages,
+                        tools,
+                        model,
+                        temperature=temperature,
+                        response_format=response_format,
+                        max_tokens=max_tokens,
+                    )
+                else:
+                    inner_stream = self._inner.stream(
+                        messages,
+                        tools,
+                        model,
+                        temperature=temperature,
+                        response_format=response_format,
+                    )
                 async for chunk in inner_stream:
                     if chunk.kind in ("text_delta", "tool_call_delta"):
                         emitted_payload = True
@@ -254,6 +271,17 @@ class RetryingModelProvider:
 
             assert retry_exc is not None
             delay = self._compute_delay(attempt, retry_exc)
+            if self._tracer is not None:
+                self._tracer.emit(
+                    run_id="",
+                    event_type="model_retry",
+                    data={
+                        "retry": attempt + 1,
+                        "error_type": type(retry_exc).__name__,
+                        "error": str(retry_exc)[:300],
+                        "delay_sec": round(delay, 3),
+                    },
+                )
             if self._on_retry is not None:
                 self._on_retry(attempt + 1, retry_exc, delay)
             await self._sleep_fn(delay)

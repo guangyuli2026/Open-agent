@@ -24,6 +24,48 @@ DEFAULT_STDERR_BUFFER_LINES: int = 100
 DEFAULT_REQUEST_TIMEOUT_SEC: float = 30.0
 # stdio 子进程关闭阶段等待优雅退出的默认超时（秒）
 DEFAULT_CLOSE_TIMEOUT_SEC: float = 5.0
+# stdio 子进程默认允许从宿主机继承的安全系统环境变量白名单（按大写键名匹配，禁透传业务密钥）
+DEFAULT_STDIO_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        # 跨平台基础与 Python 运行时变量
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMP",
+        "TMPDIR",
+        "TEMP",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        # Windows 必需系统变量
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "OS",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "SYSTEMDRIVE",
+    }
+)
 
 
 class MCPError(AgentRuntimeError):
@@ -75,8 +117,9 @@ class StdioServerParams:
     Attributes:
         command: 可执行文件路径或命令名（经 `create_subprocess_exec` 直接拉起，禁止经由 shell）。
         args: 传递给子进程的命令行参数序列，初始化时规整为不可变 `tuple`。
-        env: 可选附加环境变量映射；非 `None` 时合并到当前 `os.environ` 副本，保留 Windows
-            必需的 `PATH` / `SYSTEMROOT` / `COMSPEC` 等基础环境变量。
+        env: 可选附加环境变量映射；叠加在安全白名单（或当 `inherit_env=True` 时叠加在全量
+            `os.environ`）之上，禁止默认把宿主机 `OPENAI_API_KEY` 等密钥泄露给第三方子进程。
+        inherit_env: 是否继承全量宿主机 `os.environ`（默认 `False`，仅继承 `DEFAULT_STDIO_ENV_ALLOWLIST`）。
         cwd: 可选子进程工作目录。
         encoding: stdio JSON-RPC 帧与 stderr 解码字符集，默认 `utf-8`。
         limit_bytes: `StreamReader` 单行缓冲上限字节数，默认 `10 MiB`。
@@ -87,6 +130,7 @@ class StdioServerParams:
     command: str
     args: Sequence[str] = ()
     env: Mapping[str, str] | None = None
+    inherit_env: bool = False
     cwd: str | None = None
     encoding: str = "utf-8"
     limit_bytes: int = DEFAULT_STDIO_LIMIT_BYTES

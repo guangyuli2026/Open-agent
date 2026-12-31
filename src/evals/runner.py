@@ -18,7 +18,7 @@ import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from dotenv import load_dotenv
 
@@ -172,6 +172,7 @@ class RecordingModelProvider:
         *,
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[ModelChunk]:
         """透明转发流式调用，记录序列化请求并在 `finally` 中可靠回收底层流。"""
         system_content = (
@@ -190,13 +191,23 @@ class RecordingModelProvider:
             )
         )
 
-        inner_stream = self._inner.stream(
-            messages,
-            tools,
-            model,
-            temperature=temperature,
-            response_format=response_format,
-        )
+        if max_tokens is not None:
+            inner_stream = cast(Any, self._inner).stream(
+                messages,
+                tools,
+                model,
+                temperature=temperature,
+                response_format=response_format,
+                max_tokens=max_tokens,
+            )
+        else:
+            inner_stream = self._inner.stream(
+                messages,
+                tools,
+                model,
+                temperature=temperature,
+                response_format=response_format,
+            )
         try:
             async for chunk in inner_stream:
                 if chunk.kind == "usage" and chunk.usage is not None:

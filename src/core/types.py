@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from src.core.protocols import (
         InputGuardrail,
         OutputGuardrail,
+        TokenCounter,
         ToolGuardrail,
         ToolOutputGuardrail,
     )
@@ -81,6 +82,7 @@ class ModelChunk:
     usage: TokenUsage | None = None
     extra_content: dict[str, Any] | None = None
     reasoning_delta: str = ""
+    finish_reason: str | None = None
 
 
 @dataclass
@@ -201,6 +203,8 @@ class RunConfig:
     tool_timeout_sec: float = 60.0  # 单次工具执行超时（秒）
     doom_loop_threshold: int = 3  # 连续重复工具调用或连续报错熔断阈值
     use_native_response_format: bool = True  # 是否在兼容场景向 Provider 透传 response_format
+    max_duration_sec: float | None = None  # 单次 run/resume 总墙钟超时上限（秒，None 表示不限）
+    compact_hard_watermark_ratio: float | None = None  # 硬水位逃生比例（绕过冷却强压，None 禁用）
 
 
 @dataclass
@@ -267,6 +271,8 @@ class TurnContext:
     last_compact_turn: int = -999  # 与 snapshot.last_compact_turn 保持双向同步
     user_context: Any = None  # 透传给工具的业务依赖对象（不发给 LLM）
     cancel_event: asyncio.Event | None = None  # 外部/本轮协作式取消信号
+    token_counter: TokenCounter | None = None  # Runner 与治理中间件共享的已校准 TokenCounter
+    resolved_system_prompt: str | None = None  # 本轮已解析的原始 system prompt 缓存（不含 schema 后缀）
 
 
 ToolHandler = Callable[[dict[str, Any], TurnContext], Awaitable[str]]
@@ -302,3 +308,4 @@ class Agent:
     handoff_description: str = ""
     temperature: float = 0.0
     output_type: type[Any] | None = None  # 可选 Pydantic BaseModel，用于结构化输出约束与校验
+    max_output_tokens: int | None = None  # 可选单轮最大输出 Token 上限（透传 max_tokens）

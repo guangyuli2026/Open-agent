@@ -78,6 +78,7 @@ def _ensure_strict(
     *,
     path: tuple[str, ...],
     root: dict[str, Any],
+    resolving_refs: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """递归就地规整已深拷贝的 Schema 子树，覆盖 `$defs`、`properties`、`items` 与组合关键字。"""
     if not _is_dict(json_schema):
@@ -87,7 +88,12 @@ def _ensure_strict(
         defs = json_schema.get(defs_key)
         if _is_dict(defs):
             for def_name, def_schema in defs.items():
-                _ensure_strict(def_schema, path=(*path, defs_key, def_name), root=root)
+                _ensure_strict(
+                    def_schema,
+                    path=(*path, defs_key, def_name),
+                    root=root,
+                    resolving_refs=resolving_refs | {f"#/{defs_key}/{def_name}"},
+                )
 
     typ = json_schema.get("type")
     if typ == "object" and "additionalProperties" not in json_schema:
@@ -102,18 +108,30 @@ def _ensure_strict(
     if _is_dict(properties):
         json_schema["required"] = list(properties.keys())
         json_schema["properties"] = {
-            key: _ensure_strict(prop_schema, path=(*path, "properties", key), root=root)
+            key: _ensure_strict(
+                prop_schema,
+                path=(*path, "properties", key),
+                root=root,
+                resolving_refs=resolving_refs,
+            )
             for key, prop_schema in properties.items()
         }
 
     items = json_schema.get("items")
     if _is_dict(items):
-        json_schema["items"] = _ensure_strict(items, path=(*path, "items"), root=root)
+        json_schema["items"] = _ensure_strict(
+            items, path=(*path, "items"), root=root, resolving_refs=resolving_refs
+        )
 
     any_of = json_schema.get("anyOf")
     if _is_list(any_of):
         json_schema["anyOf"] = [
-            _ensure_strict(variant, path=(*path, "anyOf", str(i)), root=root)
+            _ensure_strict(
+                variant,
+                path=(*path, "anyOf", str(i)),
+                root=root,
+                resolving_refs=resolving_refs,
+            )
             for i, variant in enumerate(any_of)
         ]
 
@@ -123,7 +141,12 @@ def _ensure_strict(
         existing_any_of = json_schema.get("anyOf")
         merged: list[Any] = list(existing_any_of) if _is_list(existing_any_of) else []
         merged.extend(
-            _ensure_strict(variant, path=(*path, "oneOf", str(i)), root=root)
+            _ensure_strict(
+                variant,
+                path=(*path, "oneOf", str(i)),
+                root=root,
+                resolving_refs=resolving_refs,
+            )
             for i, variant in enumerate(one_of)
         )
         json_schema["anyOf"] = merged
@@ -133,11 +156,23 @@ def _ensure_strict(
     all_of = json_schema.get("allOf")
     if _is_list(all_of):
         if len(all_of) == 1:
-            json_schema.update(_ensure_strict(all_of[0], path=(*path, "allOf", "0"), root=root))
+            json_schema.update(
+                _ensure_strict(
+                    all_of[0],
+                    path=(*path, "allOf", "0"),
+                    root=root,
+                    resolving_refs=resolving_refs,
+                )
+            )
             json_schema.pop("allOf")
         else:
             json_schema["allOf"] = [
-                _ensure_strict(entry, path=(*path, "allOf", str(i)), root=root)
+                _ensure_strict(
+                    entry,
+                    path=(*path, "allOf", str(i)),
+                    root=root,
+                    resolving_refs=resolving_refs,
+                )
                 for i, entry in enumerate(all_of)
             ]
 
@@ -147,11 +182,18 @@ def _ensure_strict(
     # OpenAI strict 模式拒绝与 $ref 并存的兄弟关键字（如 description），需内联目标定义后重新规整
     ref = json_schema.get("$ref")
     if isinstance(ref, str) and len(json_schema) > 1:
+        if ref in resolving_refs:
+            raise UserError(f"Cyclic JSON schema $ref detected: {ref!r} (path={path}).")
         resolved = _resolve_ref(root=root, ref=ref)
         if not _is_dict(resolved):
             raise UserError(f"Resolved $ref {ref!r} is not an object schema")
         json_schema.pop("$ref")
         merged_schema = {**copy.deepcopy(resolved), **json_schema}
-        return _ensure_strict(merged_schema, path=path, root=root)
+        return _ensure_strict(
+            merged_schema,
+            path=path,
+            root=root,
+            resolving_refs=resolving_refs | {ref},
+        )
 
     return json_schema

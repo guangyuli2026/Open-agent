@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 from src.core.tool import function_tool
 from src.core.types import ToolSpec, TurnContext
@@ -25,12 +26,12 @@ from src.sandbox.manager import DockerSandbox
 
 
 def create_sandbox_tools(
-    sandbox: DockerSandbox,
+    sandbox: DockerSandbox | Callable[[TurnContext], DockerSandbox],
     *,
     bind_snapshot: bool = True,
     max_timeout_sec: int = 300,
 ) -> list[ToolSpec]:
-    """为指定 `DockerSandbox` 生成 3 个标准 `ToolSpec`（保持 `Agent` 严格无状态）。
+    """为指定 `DockerSandbox`（或按 `TurnContext` 动态解析的沙箱工厂）生成 3 个标准 `ToolSpec`。
 
     生成的工具清单：
       - `sandbox_exec`（`exec_sandbox` / `non_idempotent`）：在隔离容器内执行命令并返回结构化 JSON。
@@ -38,7 +39,8 @@ def create_sandbox_tools(
       - `sandbox_write_file`（`write_local` / `idempotent`）：安全写入 `workspace/` 或 `outputs/`（严禁写 `uploads/`）。
 
     Args:
-        sandbox: 已创建（并将在工具调用前启动）的 `DockerSandbox` 控制面实例。
+        sandbox: `DockerSandbox` 实例，或 `Callable[[TurnContext], DockerSandbox]`（便于无状态
+            `Agent` 跨并发请求按 `run_id` 路由到各自隔离的沙箱实例）。
         bind_snapshot: 为 `True` 时在每次工具调用时同步更新 `ctx.snapshot.sandbox_workspace_dir`
             与 `ctx.snapshot.sandbox_container_id`；为 `False` 时保持快照字段不被修改。
         max_timeout_sec: `sandbox_exec` 允许 LLM 请求的最大单次命令超时秒数（必须 `>= 1`）。
@@ -52,13 +54,16 @@ def create_sandbox_tools(
     if isinstance(max_timeout_sec, bool) or max_timeout_sec < 1:
         raise ValueError(f"max_timeout_sec must be an integer >= 1, got {max_timeout_sec!r}.")
 
-    def _sync_snapshot(ctx: TurnContext) -> None:
+    def _resolve_sandbox(ctx: TurnContext) -> DockerSandbox:
+        return sandbox(ctx) if callable(sandbox) else sandbox
+
+    def _sync_snapshot(ctx: TurnContext, active_sandbox: DockerSandbox) -> None:
         """按配置将当前沙箱宿主机根目录与活跃容器 ID 同步至 `RunSnapshot` 纯 JSON 字段。"""
         if not bind_snapshot:
             return
-        if sandbox.dirs is not None:
-            ctx.snapshot.sandbox_workspace_dir = str(sandbox.dirs.run_root)
-        ctx.snapshot.sandbox_container_id = sandbox.container_id
+        if active_sandbox.dirs is not None:
+            ctx.snapshot.sandbox_workspace_dir = str(active_sandbox.dirs.run_root)
+        ctx.snapshot.sandbox_container_id = active_sandbox.container_id
 
     @function_tool(
         name="sandbox_exec",
@@ -77,8 +82,9 @@ def create_sandbox_tools(
             raise ValueError(
                 f"timeout_sec must be between 1 and {max_timeout_sec}, got {timeout_sec}."
             )
-        _sync_snapshot(ctx)
-        result = await sandbox.exec_cmd(
+        active_sandbox = _resolve_sandbox(ctx)
+        _sync_snapshot(ctx, active_sandbox)
+        result = await active_sandbox.exec_cmd(
             cmd,
             timeout_sec=timeout_sec,
             cancel_event=ctx.cancel_event,
@@ -107,8 +113,9 @@ def create_sandbox_tools(
         Args:
             rel_path: Relative sandbox path starting with uploads/, workspace/, or outputs/.
         """
-        _sync_snapshot(ctx)
-        return await sandbox.read_file(rel_path)
+        active_sandbox = _resolve_sandbox(ctx)
+        _sync_snapshot(ctx, active_sandbox)
+        return await active_sandbox.read_file(rel_path)
 
     @function_tool(
         name="sandbox_write_file",
@@ -123,8 +130,9 @@ def create_sandbox_tools(
             rel_path: Relative sandbox path starting with workspace/ or outputs/.
             content: UTF-8 text content to write.
         """
-        _sync_snapshot(ctx)
-        await sandbox.write_file(rel_path, content)
+        active_sandbox = _resolve_sandbox(ctx)
+        _sync_snapshot(ctx, active_sandbox)
+        await active_sandbox.write_file(rel_path, content)
         bytes_written = len(content.encode("utf-8"))
         return json.dumps(
             {

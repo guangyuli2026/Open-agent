@@ -449,14 +449,14 @@ async def test_ac3_read_only_true_concurrency_vs_non_readonly_strict_serial_and_
         finally:
             non_read_active -= 1
 
-    # 混合调用顺序：write_0, read_1, exec_2, read_3, read_4（验证混合调度后严格按原始顺序回写）
+    # 混合调用顺序：write_0, read_1, read_2, read_3, exec_4（验证连续 read_only 真并发、非只读作屏障严格串行并按原序回写）
     turn1 = _tool_turn(
         [
             ("c0", "write_step", '{"step":"W1"}'),
             ("c1", "read_metric", '{"tag":"R1"}'),
-            ("c2", "exec_step", '{"step":"E1"}'),
-            ("c3", "read_metric", '{"tag":"R2"}'),
-            ("c4", "read_metric", '{"tag":"R3"}'),
+            ("c2", "read_metric", '{"tag":"R2"}'),
+            ("c3", "read_metric", '{"tag":"R3"}'),
+            ("c4", "exec_step", '{"step":"E1"}'),
         ]
     )
     provider = _ScriptedProvider([turn1, _text_turn("done")])
@@ -480,9 +480,9 @@ async def test_ac3_read_only_true_concurrency_vs_non_readonly_strict_serial_and_
     assert [m.content for m in tool_msgs] == [
         "write:W1",
         "read:R1",
-        "exec:E1",
         "read:R2",
         "read:R3",
+        "exec:E1",
     ]
 
 

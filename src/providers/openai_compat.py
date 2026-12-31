@@ -15,6 +15,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -132,11 +133,15 @@ class OpenAICompatibleProvider:
         *,
         timeout_sec: float = 90.0,
         include_usage: bool = True,
+        max_output_tokens: int | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
+        if max_output_tokens is not None and max_output_tokens <= 0:
+            raise ValueError(f"max_output_tokens must be > 0, got {max_output_tokens}.")
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._include_usage = include_usage
+        self._max_output_tokens = max_output_tokens
         # 仅当客户端由本实例内部创建时，aclose() 才负责关闭，避免误关调用方共享连接池
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
@@ -162,6 +167,7 @@ class OpenAICompatibleProvider:
         *,
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[ModelChunk]:
         """流式请求上游 Chat Completions 接口，消费者取消时确保关闭底层 HTTP 流。"""
         payload: dict[str, Any] = {
@@ -170,6 +176,11 @@ class OpenAICompatibleProvider:
             "temperature": temperature,
             "stream": True,
         }
+        effective_max_tokens = (
+            max_tokens if max_tokens is not None else self._max_output_tokens
+        )
+        if effective_max_tokens is not None:
+            payload["max_tokens"] = effective_max_tokens
         if self._include_usage:
             payload["stream_options"] = {"include_usage": True}
         if tools:
@@ -201,7 +212,18 @@ class OpenAICompatibleProvider:
                     if data_str == "[DONE]":
                         yield ModelChunk(kind="done")
                         return
-                    event = json.loads(data_str)
+                    try:
+                        event = json.loads(data_str)
+                    except json.JSONDecodeError as exc:
+                        raise ProviderHTTPError(
+                            502,
+                            f"Malformed SSE JSON payload: {data_str[:200]}",
+                        ) from exc
+                    if not isinstance(event, dict):
+                        raise ProviderHTTPError(
+                            502,
+                            f"Unexpected SSE JSON event type {type(event).__name__}: {data_str[:200]}",
+                        )
                     for chunk in self._decode_event(event):
                         yield chunk
         except asyncio.CancelledError:
@@ -210,11 +232,35 @@ class OpenAICompatibleProvider:
 
     @staticmethod
     def _decode_event(event: dict[str, Any]) -> list[ModelChunk]:
-        """将单条 SSE JSON 事件解码为一个或多个内部 `ModelChunk`（兼容 text/reasoning/tool_calls/usage）。"""
+        """将单条 SSE JSON 事件解码为一个或多个内部 `ModelChunk`（兼容 error/finish_reason/text/reasoning/tool_calls/usage）。"""
+        raw_error = event.get("error")
+        if raw_error is not None:
+            err_status = 502
+            if isinstance(raw_error, dict):
+                raw_code = raw_error.get("code")
+                raw_http_status = raw_error.get("status")
+                for candidate in (raw_http_status, raw_code):
+                    if (
+                        isinstance(candidate, int)
+                        and not isinstance(candidate, bool)
+                        and 400 <= candidate <= 599
+                    ):
+                        err_status = candidate
+                        break
+                err_body = json.dumps(raw_error, ensure_ascii=False)
+            else:
+                err_body = str(raw_error)
+            raise ProviderHTTPError(err_status, err_body)
+
         chunks: list[ModelChunk] = []
+        raw_finish: str | None = None
         choices = event.get("choices") or []
         if choices:
-            delta = choices[0].get("delta") or {}
+            choice0 = choices[0]
+            finish_val = choice0.get("finish_reason")
+            if isinstance(finish_val, str) and finish_val:
+                raw_finish = finish_val
+            delta = choice0.get("delta") or {}
             text = delta.get("content")
             reasoning = delta.get("reasoning_content")
             if text or reasoning:
@@ -242,6 +288,11 @@ class OpenAICompatibleProvider:
         raw_usage = event.get("usage")
         if isinstance(raw_usage, dict):
             chunks.append(ModelChunk(kind="usage", usage=_parse_usage(raw_usage)))
+        if raw_finish is not None:
+            if chunks:
+                chunks[-1] = replace(chunks[-1], finish_reason=raw_finish)
+            else:
+                chunks.append(ModelChunk(kind="done", finish_reason=raw_finish))
         return chunks
 
 
@@ -254,10 +305,13 @@ async def assemble_stream_response(chunks: AsyncIterator[ModelChunk]) -> ModelRe
     # 按 tool_call_index 聚合跨 SSE 帧拆分的工具名称、参数 JSON 与 extra_content
     tc_slots: dict[int, dict[str, Any]] = {}
     usage = TokenUsage()
+    observed_finish_reason: str | None = None
 
     async for chunk in chunks:
         if first_chunk_t is None and chunk.kind in ("text_delta", "tool_call_delta"):
             first_chunk_t = time.perf_counter()
+        if chunk.finish_reason:
+            observed_finish_reason = chunk.finish_reason
         if chunk.kind == "text_delta":
             if chunk.text:
                 text_parts.append(chunk.text)
@@ -302,7 +356,7 @@ async def assemble_stream_response(chunks: AsyncIterator[ModelChunk]) -> ModelRe
 
     now = time.perf_counter()
     ttft_ms = (first_chunk_t - t0) * 1000 if first_chunk_t is not None else 0.0
-    finish_reason = "tool_calls" if tool_calls else "stop"
+    finish_reason = observed_finish_reason or ("tool_calls" if tool_calls else "stop")
     return ModelResponse(
         content="".join(text_parts),
         tool_calls=tool_calls,

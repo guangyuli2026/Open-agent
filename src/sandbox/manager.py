@@ -163,6 +163,11 @@ class DockerSandboxConfig:
     docker_cmd_timeout_sec: float = 30.0
     label_prefix: str = "agent_runtime"
     execd_host_path: Path | None = None
+    memory_swap: str | None = None
+    ulimit_fsize: int | None = 50 * 1024 * 1024
+    ulimit_nofile: int | None = 256
+    max_workspace_bytes: int | None = None
+    max_workspace_files: int | None = None
 
     def __post_init__(self) -> None:
         """构造期 Fail-Fast 校验全部关键配置字段，非法参数立即抛出 `ValueError`。"""
@@ -209,6 +214,18 @@ class DockerSandboxConfig:
             or self.docker_cmd_timeout_sec <= 0.0
         ):
             raise ValueError("DockerSandboxConfig.docker_cmd_timeout_sec must be a finite number > 0.")
+        if self.memory_swap is not None and (
+            not isinstance(self.memory_swap, str) or not self.memory_swap.strip()
+        ):
+            raise ValueError("DockerSandboxConfig.memory_swap must be a non-empty string or None.")
+        for opt_name, opt_val in (
+            ("ulimit_fsize", self.ulimit_fsize),
+            ("ulimit_nofile", self.ulimit_nofile),
+            ("max_workspace_bytes", self.max_workspace_bytes),
+            ("max_workspace_files", self.max_workspace_files),
+        ):
+            if opt_val is not None and (isinstance(opt_val, bool) or opt_val <= 0):
+                raise ValueError(f"DockerSandboxConfig.{opt_name} must be > 0 or None.")
 
     def resolve_execd_host_path(self) -> Path:
         """解析宿主机 `execd.py` 绝对路径（默认指向同目录 `src/sandbox/execd.py`）。
@@ -499,7 +516,7 @@ class DockerSandbox:
         cfg = self._config
         prefix = cfg.label_prefix
         expires_at = int(self._clock()) + cfg.ttl_sec
-        return [
+        args = [
             "run",
             "-d",
             "--rm",
@@ -518,26 +535,86 @@ class DockerSandbox:
             cfg.cpus,
             "--memory",
             cfg.memory,
+            "--memory-swap",
+            cfg.memory_swap if cfg.memory_swap is not None else cfg.memory,
             "--pids-limit",
             str(cfg.pids_limit),
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "-v",
-            f"{execd_host_path}:{CONTAINER_EXECD_PATH}:ro",
-            "-v",
-            f"{dirs.uploads_dir}:{CONTAINER_SANDBOX_ROOT}/uploads:ro",
-            "-v",
-            f"{dirs.workspace_dir}:{CONTAINER_SANDBOX_ROOT}/workspace:rw",
-            "-v",
-            f"{dirs.outputs_dir}:{CONTAINER_SANDBOX_ROOT}/outputs:rw",
-            "-w",
-            f"{CONTAINER_SANDBOX_ROOT}/workspace",
-            cfg.image,
-            "sleep",
-            "infinity",
         ]
+        if cfg.ulimit_fsize is not None:
+            args.extend(["--ulimit", f"fsize={cfg.ulimit_fsize}:{cfg.ulimit_fsize}"])
+        if cfg.ulimit_nofile is not None:
+            args.extend(["--ulimit", f"nofile={cfg.ulimit_nofile}:{cfg.ulimit_nofile}"])
+        args.extend(
+            [
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "-v",
+                f"{execd_host_path}:{CONTAINER_EXECD_PATH}:ro",
+                "-v",
+                f"{dirs.uploads_dir}:{CONTAINER_SANDBOX_ROOT}/uploads:ro",
+                "-v",
+                f"{dirs.workspace_dir}:{CONTAINER_SANDBOX_ROOT}/workspace:rw",
+                "-v",
+                f"{dirs.outputs_dir}:{CONTAINER_SANDBOX_ROOT}/outputs:rw",
+                "-w",
+                f"{CONTAINER_SANDBOX_ROOT}/workspace",
+                cfg.image,
+                "sleep",
+                "infinity",
+            ]
+        )
+        return args
+
+    def _check_workspace_quota_sync(
+        self,
+        dirs: RunSandboxDirs,
+        *,
+        extra_bytes: int = 0,
+        extra_files: int = 0,
+    ) -> None:
+        """巡检宿主机可写分区（`workspace/` 与 `outputs/`）的总字节数与文件数配额（跳过符号链接）。"""
+        max_bytes = self._config.max_workspace_bytes
+        max_files = self._config.max_workspace_files
+        if max_bytes is None and max_files is None:
+            return
+        total_bytes = max(0, extra_bytes)
+        total_files = max(0, extra_files)
+        for zone_dir in (dirs.workspace_dir, dirs.outputs_dir):
+            if not zone_dir.exists() or is_forbidden_link(zone_dir):
+                continue
+            for root, dirnames, filenames in os.walk(zone_dir, followlinks=False):
+                root_path = Path(root)
+                dirnames[:] = [d for d in dirnames if not is_forbidden_link(root_path / d)]
+                for fname in filenames:
+                    fpath = root_path / fname
+                    if is_forbidden_link(fpath):
+                        continue
+                    try:
+                        st = os.lstat(fpath)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    total_bytes += st.st_size
+                    total_files += 1
+                    if max_bytes is not None and total_bytes > max_bytes:
+                        raise SandboxError(
+                            f"Sandbox workspace quota exceeded: {total_bytes} bytes > max_workspace_bytes ({max_bytes})."
+                        )
+                    if max_files is not None and total_files > max_files:
+                        raise SandboxError(
+                            f"Sandbox workspace file count exceeded: {total_files} files > max_workspace_files ({max_files})."
+                        )
+        if max_bytes is not None and total_bytes > max_bytes:
+            raise SandboxError(
+                f"Sandbox workspace quota exceeded: {total_bytes} bytes > max_workspace_bytes ({max_bytes})."
+            )
+        if max_files is not None and total_files > max_files:
+            raise SandboxError(
+                f"Sandbox workspace file count exceeded: {total_files} files > max_workspace_files ({max_files})."
+            )
 
     async def _launch_container(self, dirs: RunSandboxDirs) -> str:
         """校验 `execd.py` 存在并以硬化参数启动容器，返回新容器 ID。"""
@@ -639,6 +716,12 @@ class DockerSandbox:
 
         # 前置已取消快路径：零子进程开销直接返回取消终态
         if cancel_event is not None and cancel_event.is_set():
+            if self._dirs is not None and (
+                self._config.max_workspace_bytes is not None
+                or self._config.max_workspace_files is not None
+            ):
+                await asyncio.to_thread(self._check_workspace_quota_sync, self._dirs)
+
             return ExecResult(
                 exit_code=130,
                 stdout="",
@@ -817,6 +900,12 @@ class DockerSandbox:
                     if exit_frame is not None and isinstance(exit_frame.get("duration_ms"), (int, float))
                     else elapsed_ms
                 )
+                if self._dirs is not None and (
+                    self._config.max_workspace_bytes is not None
+                    or self._config.max_workspace_files is not None
+                ):
+                    await asyncio.to_thread(self._check_workspace_quota_sync, self._dirs)
+
                 return ExecResult(
                     exit_code=final_exit_code,
                     stdout=stdout_text,
@@ -845,6 +934,12 @@ class DockerSandbox:
                 stderr_text = "".join(stderr_parts)
                 if is_truncated:
                     stderr_text = _format_truncation_stderr(stderr_text, max_bytes=effective_max_bytes)
+
+                if self._dirs is not None and (
+                    self._config.max_workspace_bytes is not None
+                    or self._config.max_workspace_files is not None
+                ):
+                    await asyncio.to_thread(self._check_workspace_quota_sync, self._dirs)
 
                 return ExecResult(
                     exit_code=124,
@@ -892,6 +987,12 @@ class DockerSandbox:
                 if isinstance(raw_duration, (int, float)) and not isinstance(raw_duration, bool)
                 else elapsed_ms
             )
+            if self._dirs is not None and (
+                self._config.max_workspace_bytes is not None
+                or self._config.max_workspace_files is not None
+            ):
+                await asyncio.to_thread(self._check_workspace_quota_sync, self._dirs)
+
             return ExecResult(
                 exit_code=exit_code,
                 stdout=stdout_text,
@@ -1058,6 +1159,26 @@ class DockerSandbox:
                 raise SandboxPathError(f"Refusing to write to symlink or reparse point: {rel_path!r}")
             if target.exists() and target.is_dir():
                 raise SandboxPathError(f"Cannot overwrite directory with file: {rel_path!r}")
+
+            if (
+                self._config.max_workspace_bytes is not None
+                or self._config.max_workspace_files is not None
+            ):
+                existing_size = 0
+                is_new_file = True
+                if target.exists():
+                    try:
+                        st = os.lstat(target)
+                        if stat.S_ISREG(st.st_mode):
+                            existing_size = st.st_size
+                            is_new_file = False
+                    except OSError:
+                        pass
+                self._check_workspace_quota_sync(
+                    dirs,
+                    extra_bytes=max(0, len(raw_bytes) - existing_size),
+                    extra_files=1 if is_new_file else 0,
+                )
 
             try:
                 if sys.platform != "win32":

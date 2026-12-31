@@ -32,12 +32,19 @@ def _format_messages_text(
             segments.append(msg.name)
         if msg.content:
             segments.append(msg.content)
+        reasoning = msg.metadata.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            segments.append(reasoning)
         if msg.tool_call_id:
             segments.append(msg.tool_call_id)
         for tc in msg.tool_calls:
             overhead += 3
             segments.append(tc.name)
             segments.append(tc.arguments_json)
+            if tc.extra_content is not None:
+                segments.append(
+                    json.dumps(tc.extra_content, ensure_ascii=False, separators=(",", ":"))
+                )
     if tools:
         overhead += 6
         segments.append(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))

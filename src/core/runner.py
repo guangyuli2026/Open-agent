@@ -28,10 +28,11 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, cast
 
 from src.core.exceptions import (
+    AgentRuntimeError,
     DoomLoopDetected,
     GuardrailTripwireTriggered,
     MaxHandoffsExceeded,
@@ -44,7 +45,7 @@ from src.core.exceptions import (
     UserError,
 )
 from src.core.handoffs import Handoff, HandoffInputData, resolve_handoffs
-from src.core.hooks import MiddlewareChain
+from src.core.hooks import DoomLoopMiddleware, MiddlewareChain, TokenBudgetMiddleware
 from src.core.output_schema import OutputSchema, build_output_schema
 from src.core.protocols import InputGuardrail, Middleware, ModelProvider, SessionStore, TokenCounter
 from src.core.tool import function_tool, to_openai_tool_schema
@@ -145,6 +146,98 @@ class _NextStepHandoffLimitReached:
     """触发了 `RunConfig.max_handoffs` 上限，需终止运行。"""
 
 
+@dataclass(frozen=True)
+class _ToolOutputTripRecord:
+    """工具输出护栏纯计算阶段记录的单条命中详情（延迟至 Stage 3 按 0..N-1 序发射事件）。"""
+
+    guardrail_name: str
+    decision: GuardrailDecision
+
+
+@dataclass(frozen=True)
+class _ToolOutputEvalResult:
+    """工具输出护栏纯计算结果：确保在写 WAL 前完成脱敏/阻断且零流事件乱序副作用。"""
+
+    output: str
+    trips: tuple[_ToolOutputTripRecord, ...] = ()
+    hard_blocked: bool = False
+    raise_exc: GuardrailTripwireTriggered | None = None
+
+
+@dataclass
+class _RunLockEntry:
+    """带引用计数的 per-`run_id` 异步锁表项，等待归零即淘汰防止内存泄漏。"""
+
+    lock: asyncio.Lock
+    refs: int = 0
+
+
+_RISK_ORDER: dict[ToolRisk, int] = {
+    "read_only": 0,
+    "write_local": 1,
+    "exec_sandbox": 2,
+    "destructive": 3,
+}
+
+
+def _derive_subagent_risk(root_agent: Agent) -> ToolRisk:
+    """沿子 Agent 工具集及可达 `handoffs` 图推导最高风险等级（带环路防护）。"""
+    max_risk: ToolRisk = "read_only"
+    max_level = 0
+    visited: set[int] = set()
+    stack: list[Agent] = [root_agent]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        for spec in current.tools:
+            level = _RISK_ORDER[spec.risk]
+            if level > max_level:
+                max_level = level
+                max_risk = spec.risk
+                if max_level == 3:
+                    return max_risk
+        for ho in resolve_handoffs(current):
+            stack.append(ho.target_agent)
+    return max_risk
+
+
+def _build_execution_segments(slots: list[_ToolSlot]) -> list[tuple[bool, list[_ToolSlot]]]:
+    """按 0..N-1 原序切分工具执行段：连续 `read_only` 合并并发，非只读构成串行屏障。"""
+    segments: list[tuple[bool, list[_ToolSlot]]] = []
+    ro_buffer: list[_ToolSlot] = []
+    for slot in slots:
+        if slot.state != "pending_exec":
+            continue
+        if slot.spec.risk == "read_only":
+            ro_buffer.append(slot)
+            continue
+        if ro_buffer:
+            segments.append((True, ro_buffer))
+            ro_buffer = []
+        segments.append((False, [slot]))
+    if ro_buffer:
+        segments.append((True, ro_buffer))
+    return segments
+
+
+def _is_unrecoverable_error(exc: Exception) -> tuple[bool, str]:
+    """判定异常是否属于不可恢复错误（应写入 `failed` 终态并保留 5xx/网络/崩溃可恢复性）。"""
+    if isinstance(exc, UserError):
+        return True, f"unrecoverable_error:{type(exc).__name__}"
+    status_code = getattr(exc, "status_code", None)
+    if (
+        isinstance(status_code, int)
+        and not isinstance(status_code, bool)
+        and 400 <= status_code < 500
+        and status_code not in (408, 429)
+    ):
+        return True, f"provider_http_error:{status_code}"
+    return False, ""
+
+
 @dataclass
 class _ToolSlot:
     """单轮批量工具调度的槽位状态，确保并发/串行分级执行后按原始顺序精确回写。
@@ -159,6 +252,7 @@ class _ToolSlot:
         is_error: 执行结果是否为受控错误（超时、业务异常或跳过）。
         timed_out: 是否因超过 `tool_timeout_sec` 触发超时。
         error_type: 错误类型名称（如 `"ToolTimeoutError"`）。
+        output_eval: 纯计算阶段产出的工具输出护栏结果。
     """
 
     index: int
@@ -170,6 +264,7 @@ class _ToolSlot:
     is_error: bool = False
     timed_out: bool = False
     error_type: str | None = None
+    output_eval: _ToolOutputEvalResult | None = None
 
 
 @dataclass(frozen=True)
@@ -368,6 +463,8 @@ class StreamedRunResult:
         self._task = task
         self._snapshot = snapshot
         self._cancel_event = cancel_event
+        self._consuming = False
+        self._run_end_seen = False
 
     @property
     def snapshot(self) -> RunSnapshot:
@@ -381,7 +478,11 @@ class StreamedRunResult:
 
     @property
     def final_output_parsed(self) -> Any:
-        """返回 `output_type` 校验通过后的 JSON 兼容结构化结果；未配置或未完成时为 `None`。"""
+        """返回 `output_type` 校验通过后的 JSON 兼容结构化结果；未消费到 `run_end` 或未完成时为 `None`。"""
+        if self._consuming and not self._run_end_seen:
+            return None
+        if not self._run_end_seen and not self._task.done():
+            return None
         return self._snapshot.final_output_parsed
 
     @property
@@ -401,6 +502,7 @@ class StreamedRunResult:
         Yields:
             运行期间按序产生的 `StreamEvent`。
         """
+        self._consuming = True
         try:
             while True:
                 item = await self._queue.get()
@@ -412,10 +514,13 @@ class StreamedRunResult:
                         _ = self._task.exception()
                     raise item
                 assert isinstance(item, StreamEvent)
+                if item.kind == "run_end":
+                    self._run_end_seen = True
                 yield item
             if self._task.done() and not self._task.cancelled():
                 self._task.result()
         finally:
+            self._consuming = False
             # 消费端提前 break 或抛错时强制终止后台任务，防止悬空协程与 HTTP 流泄漏
             if not self._task.done():
                 self._cancel_event.set()
@@ -451,6 +556,8 @@ class Runner:
         middlewares: list[Middleware] | None = None,
         raise_on_guardrail: bool = False,
         session_store: SessionStore | None = None,
+        enable_default_guards: bool = True,
+        buffer_stream_on_output_guardrail: bool = True,
     ) -> None:
         """初始化执行引擎。
 
@@ -459,21 +566,68 @@ class Runner:
             tracer: 可选 JSONL 观测记录器。
             token_counter_factory: 按模型名创建 `TokenCounter` 的工厂函数。
             include_strict_tool_flag: 是否在工具定义中附带 OpenAI `strict: True` 标志。
-            raise_on_limit: 触达轮次/交接/校验重试/Token 预算/死循环上限时是否抛出受控异常。
+            raise_on_limit: 触达轮次/交接/校验重试/Token 预算/死循环/总时长上限时是否抛出受控异常。
             middlewares: 可选 `Middleware` 列表，按正序入、逆序出洋葱模型调度。
             raise_on_guardrail: 护栏命中（不含 `action=="pause"` 正常审批挂起）时是否抛出
                 `GuardrailTripwireTriggered`。
             session_store: 可选会话快照与 WAL 工具账本持久化存储；为 `None` 时零持久化开销。
+            enable_default_guards: 是否自动补齐缺失的 `TokenBudgetMiddleware`（前置）与
+                `DoomLoopMiddleware`（后置，逆序 `after_tool` 先于 Offload 识别报错）。
+            buffer_stream_on_output_guardrail: 当 Agent 配置 `output_guardrails` 时是否启用回合级
+                流式缓冲以防止违规 `text_delta` 先吐字后拦截（`output_type` 始终强制缓冲）。
         """
+        effective_middlewares: list[Middleware] = list(middlewares) if middlewares else []
+        if enable_default_guards:
+            if not any(isinstance(mw, TokenBudgetMiddleware) for mw in effective_middlewares):
+                effective_middlewares.insert(0, TokenBudgetMiddleware())
+            if not any(isinstance(mw, DoomLoopMiddleware) for mw in effective_middlewares):
+                effective_middlewares.append(DoomLoopMiddleware())
+
         self._provider = provider
         self._tracer = tracer
         self._token_counter_factory = token_counter_factory
         self._token_counters: dict[str, TokenCounter] = {}
         self._include_strict_tool_flag = include_strict_tool_flag
         self._raise_on_limit = raise_on_limit
-        self._middleware_chain = MiddlewareChain(middlewares)
+        self._middleware_chain = MiddlewareChain(effective_middlewares)
         self._raise_on_guardrail = raise_on_guardrail
         self._session_store = session_store
+        self._buffer_stream_on_output_guardrail = buffer_stream_on_output_guardrail
+        self._run_locks: dict[str, _RunLockEntry] = {}
+
+    async def _acquire_run_lock(self, run_id: str) -> None:
+        """获取指定 `run_id` 的引用计数互斥锁；若等待期间被取消则自动回收引用。"""
+        entry = self._run_locks.get(run_id)
+        if entry is None:
+            entry = _RunLockEntry(lock=asyncio.Lock(), refs=0)
+            self._run_locks[run_id] = entry
+        entry.refs += 1
+        try:
+            await entry.lock.acquire()
+        except BaseException:
+            entry.refs -= 1
+            if entry.refs == 0 and self._run_locks.get(run_id) is entry:
+                self._run_locks.pop(run_id, None)
+            raise
+
+    def _release_run_lock(self, run_id: str) -> None:
+        """释放指定 `run_id` 的引用计数互斥锁并在无等待者时淘汰表项。"""
+        entry = self._run_locks.get(run_id)
+        if entry is None:
+            return
+        entry.lock.release()
+        entry.refs -= 1
+        if entry.refs == 0 and self._run_locks.get(run_id) is entry:
+            self._run_locks.pop(run_id, None)
+
+    @contextlib.asynccontextmanager
+    async def _run_lock_guard(self, run_id: str) -> AsyncIterator[None]:
+        """per-`run_id` 异步互斥锁上下文管理器。"""
+        await self._acquire_run_lock(run_id)
+        try:
+            yield
+        finally:
+            self._release_run_lock(run_id)
 
     async def _save_snapshot_if_enabled(self, snapshot: RunSnapshot) -> None:
         """当已配置 `session_store` 时将当前快照持久化为检查点；未配置时零开销跳过。"""
@@ -976,24 +1130,25 @@ class Runner:
             UserError: 快照状态不合法、活跃 Agent 不存在或裁决/续聊参数非法时立即抛出且不修改快照。
         """
         run_config = config or RunConfig()
-        plan = self._validate_resume_request(
-            agent,
-            snapshot,
-            resolutions=resolutions,
-            user_input=user_input,
-            agent_registry=agent_registry,
-            allow_running=False,
-        )
-        return await self._execute_resume(
-            plan=plan,
-            snapshot=snapshot,
-            user_input=user_input,
-            config=run_config,
-            cancel_event=cancel_event,
-            user_context=user_context,
-            event_sink=None,
-            parent_run_id=parent_run_id,
-        )
+        async with self._run_lock_guard(snapshot.run_id):
+            plan = self._validate_resume_request(
+                agent,
+                snapshot,
+                resolutions=resolutions,
+                user_input=user_input,
+                agent_registry=agent_registry,
+                allow_running=False,
+            )
+            return await self._execute_resume(
+                plan=plan,
+                snapshot=snapshot,
+                user_input=user_input,
+                config=run_config,
+                cancel_event=cancel_event,
+                user_context=user_context,
+                event_sink=None,
+                parent_run_id=parent_run_id,
+            )
 
     def resume_streamed_from_snapshot(
         self,
@@ -1041,16 +1196,17 @@ class Runner:
 
         async def _driver() -> RunSnapshot:
             try:
-                return await self._execute_resume(
-                    plan=plan,
-                    snapshot=snapshot,
-                    user_input=user_input,
-                    config=run_config,
-                    cancel_event=effective_cancel,
-                    user_context=user_context,
-                    event_sink=queue.put_nowait,
-                    parent_run_id=parent_run_id,
-                )
+                async with self._run_lock_guard(snapshot.run_id):
+                    return await self._execute_resume(
+                        plan=plan,
+                        snapshot=snapshot,
+                        user_input=user_input,
+                        config=run_config,
+                        cancel_event=effective_cancel,
+                        user_context=user_context,
+                        event_sink=queue.put_nowait,
+                        parent_run_id=parent_run_id,
+                    )
             except BaseException as exc:
                 queue.put_nowait(exc)
                 raise
@@ -1098,23 +1254,24 @@ class Runner:
             UserError: 未配置 `session_store`、快照不存在、终态不可恢复或参数非法时无副作用抛出。
         """
         run_config = config or RunConfig()
-        snapshot, plan = await self._load_and_validate_persisted_resume(
-            agent,
-            run_id,
-            resolutions=resolutions,
-            user_input=user_input,
-            agent_registry=agent_registry,
-        )
-        return await self._execute_resume(
-            plan=plan,
-            snapshot=snapshot,
-            user_input=user_input,
-            config=run_config,
-            cancel_event=cancel_event,
-            user_context=user_context,
-            event_sink=None,
-            parent_run_id=parent_run_id,
-        )
+        async with self._run_lock_guard(run_id):
+            snapshot, plan = await self._load_and_validate_persisted_resume(
+                agent,
+                run_id,
+                resolutions=resolutions,
+                user_input=user_input,
+                agent_registry=agent_registry,
+            )
+            return await self._execute_resume(
+                plan=plan,
+                snapshot=snapshot,
+                user_input=user_input,
+                config=run_config,
+                cancel_event=cancel_event,
+                user_context=user_context,
+                event_sink=None,
+                parent_run_id=parent_run_id,
+            )
 
     async def resume_streamed(
         self,
@@ -1129,43 +1286,51 @@ class Runner:
         user_context: Any = None,
         agent_registry: Mapping[str, Agent] | None = None,
     ) -> StreamedRunResult:
-        """流式版本的持久化 `resume()`：先异步加载并 Fail-Fast 校验，再返回 `StreamedRunResult`。"""
+        """流式版本的持久化 `resume()`：在 per-`run_id` 锁内加载并 Fail-Fast 校验，再移交锁至后台流任务。"""
         run_config = config or RunConfig()
-        snapshot, plan = await self._load_and_validate_persisted_resume(
-            agent,
-            run_id,
-            resolutions=resolutions,
-            user_input=user_input,
-            agent_registry=agent_registry,
-        )
-        effective_cancel = cancel_event or asyncio.Event()
-        queue: asyncio.Queue[StreamEvent | BaseException | object] = asyncio.Queue()
+        await self._acquire_run_lock(run_id)
+        lock_handed_off = False
+        try:
+            snapshot, plan = await self._load_and_validate_persisted_resume(
+                agent,
+                run_id,
+                resolutions=resolutions,
+                user_input=user_input,
+                agent_registry=agent_registry,
+            )
+            effective_cancel = cancel_event or asyncio.Event()
+            queue: asyncio.Queue[StreamEvent | BaseException | object] = asyncio.Queue()
 
-        async def _driver() -> RunSnapshot:
-            try:
-                return await self._execute_resume(
-                    plan=plan,
-                    snapshot=snapshot,
-                    user_input=user_input,
-                    config=run_config,
-                    cancel_event=effective_cancel,
-                    user_context=user_context,
-                    event_sink=queue.put_nowait,
-                    parent_run_id=parent_run_id,
-                )
-            except BaseException as exc:
-                queue.put_nowait(exc)
-                raise
-            finally:
-                queue.put_nowait(_STREAM_END_SENTINEL)
+            async def _driver() -> RunSnapshot:
+                try:
+                    return await self._execute_resume(
+                        plan=plan,
+                        snapshot=snapshot,
+                        user_input=user_input,
+                        config=run_config,
+                        cancel_event=effective_cancel,
+                        user_context=user_context,
+                        event_sink=queue.put_nowait,
+                        parent_run_id=parent_run_id,
+                    )
+                except BaseException as exc:
+                    queue.put_nowait(exc)
+                    raise
+                finally:
+                    self._release_run_lock(run_id)
+                    queue.put_nowait(_STREAM_END_SENTINEL)
 
-        task = asyncio.create_task(_driver())
-        return StreamedRunResult(
-            queue=queue,
-            task=task,
-            snapshot=snapshot,
-            cancel_event=effective_cancel,
-        )
+            task = asyncio.create_task(_driver())
+            lock_handed_off = True
+            return StreamedRunResult(
+                queue=queue,
+                task=task,
+                snapshot=snapshot,
+                cancel_event=effective_cancel,
+            )
+        finally:
+            if not lock_handed_off:
+                self._release_run_lock(run_id)
 
     def as_tool(
         self,
@@ -1173,23 +1338,25 @@ class Runner:
         *,
         tool_name: str | None = None,
         tool_description: str | None = None,
-        risk: ToolRisk = "read_only",
+        risk: ToolRisk | None = None,
         idempotency: ToolIdempotency = "idempotent",
     ) -> ToolSpec:
         """将专家子 `Agent` 封装为可被父 Agent 调用的标准 `ToolSpec`。
 
-        调用时自动递增 `subagent_depth`、校验深度上限、以父级 `ctx.snapshot.run_id`
-        作为 `parent_run_id` 透传观测链路，并将子运行 Token 消耗向上汇总到父快照。
+        调用时自动推导子 Agent 工具风险、扣减父级剩余 Token 预算、递增 `subagent_depth`、
+        以父级 `ctx.snapshot.run_id` 作为 `parent_run_id` 透传观测链路，并在子运行未以
+        `"completed"` 收口时显式抛出受控异常而非静默吞掉挂起/熔断/失败状态。
         """
         resolved_name = tool_name or f"ask_{agent.name.lower().replace(' ', '_')}"
         resolved_desc = tool_description or (
             agent.handoff_description or f"Delegate a focused subtask to the {agent.name} agent."
         )
+        resolved_risk: ToolRisk = risk if risk is not None else _derive_subagent_risk(agent)
 
         @function_tool(
             name=resolved_name,
             description=resolved_desc,
-            risk=risk,
+            risk=resolved_risk,
             idempotency=idempotency,
         )
         async def _invoke_subagent(ctx: TurnContext, task: str) -> str:
@@ -1203,13 +1370,26 @@ class Runner:
                 raise MaxSubagentDepthExceeded(
                     f"Sub-agent depth {next_depth} exceeds max_subagent_depth={ctx.config.max_subagent_depth}."
                 )
+
+            sub_config = ctx.config
+            if ctx.config.max_total_tokens is not None:
+                consumed = ctx.snapshot.total_input_tokens + ctx.snapshot.total_output_tokens
+                remaining = ctx.config.max_total_tokens - consumed
+                if remaining <= 0:
+                    raise TokenBudgetExceeded(
+                        f"Parent run '{ctx.snapshot.run_id}' has no remaining token budget "
+                        f"before invoking sub-agent '{agent.name}' "
+                        f"(consumed={consumed}, max_total_tokens={ctx.config.max_total_tokens})."
+                    )
+                sub_config = replace(ctx.config, max_total_tokens=remaining)
+
             sub_run_id = f"{ctx.snapshot.run_id}__sub_{agent.name}_{uuid.uuid4().hex[:6]}"
             sub_snapshot = await self.run(
                 agent,
                 task,
                 run_id=sub_run_id,
                 parent_run_id=ctx.snapshot.run_id,
-                config=ctx.config,
+                config=sub_config,
                 cancel_event=ctx.cancel_event,
                 user_context=ctx.user_context,
                 subagent_depth=next_depth,
@@ -1218,7 +1398,30 @@ class Runner:
             ctx.snapshot.total_input_tokens += sub_snapshot.total_input_tokens
             ctx.snapshot.total_output_tokens += sub_snapshot.total_output_tokens
             ctx.snapshot.cached_input_tokens += sub_snapshot.cached_input_tokens
-            return _extract_final_output(sub_snapshot)
+
+            if sub_snapshot.status == "completed":
+                return _extract_final_output(sub_snapshot)
+            if sub_snapshot.status == "failed" and sub_snapshot.termination_reason.startswith(
+                "token_budget_exceeded:"
+            ):
+                raise TokenBudgetExceeded(
+                    f"Sub-agent '{agent.name}' ({sub_snapshot.run_id}) exceeded remaining token budget: "
+                    f"{sub_snapshot.termination_reason}"
+                )
+            if sub_snapshot.status == "paused":
+                pending_summary = ", ".join(
+                    f"{p.tool_name}({p.execution_key})" for p in sub_snapshot.pending_approvals
+                )
+                raise AgentRuntimeError(
+                    f"Sub-agent '{agent.name}' paused for approval "
+                    f"(sub_run_id={sub_snapshot.run_id}, reason={sub_snapshot.termination_reason}, "
+                    f"pending=[{pending_summary}])."
+                )
+            raise AgentRuntimeError(
+                f"Sub-agent '{agent.name}' did not complete "
+                f"(status={sub_snapshot.status}, sub_run_id={sub_snapshot.run_id}, "
+                f"reason={sub_snapshot.termination_reason})."
+            )
 
         return _invoke_subagent
 
@@ -1313,6 +1516,20 @@ class Runner:
                     ):
                         # 上次 approve 执行完毕并落盘 WAL 后崩溃：直接回放绝不二次触发副作用
                         output = existing_wal.result_text or ""
+                        if active_agent.tool_output_guardrails and existing_wal.state != "BLOCKED":
+                            replay_eval = await self._evaluate_tool_output_guardrails(
+                                ctx=ctx,
+                                call=call,
+                                spec=spec,
+                                output=output,
+                            )
+                            output = self._finalize_tool_output_guardrails(
+                                ctx=ctx,
+                                call=call,
+                                eval_result=replay_eval,
+                                event_sink=event_sink,
+                                parent_run_id=parent_run_id,
+                            )
                         snapshot.messages.append(
                             Message(role="tool", name=call.name, tool_call_id=call.id, content=output)
                         )
@@ -1357,12 +1574,111 @@ class Runner:
                             )
                         continue
 
-                    await self._record_tool_pending(
-                        snapshot=snapshot,
+                    pending_record = ToolExecutionRecord(
+                        execution_key=pending.execution_key,
+                        run_id=snapshot.run_id,
                         turn_index=turn_index,
-                        call=call,
-                        spec=spec,
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        args_json=call.arguments_json,
+                        idempotency=spec.idempotency,
+                        state="PENDING",
                     )
+                    if self._session_store is not None:
+                        try_claim = getattr(self._session_store, "try_claim_tool_pending", None)
+                        if callable(try_claim):
+                            claimed = await try_claim(
+                                pending_record,
+                                allow_overwrite_states=("UNCERTAIN",),
+                            )
+                            if not claimed:
+                                loader = getattr(self._session_store, "load_tool_record", None)
+                                latest_wal: ToolExecutionRecord | None = (
+                                    await loader(pending.execution_key) if callable(loader) else None
+                                )
+                                if latest_wal is not None and latest_wal.state in (
+                                    "SUCCEEDED",
+                                    "FAILED",
+                                    "BLOCKED",
+                                ):
+                                    output = latest_wal.result_text or ""
+                                    if (
+                                        active_agent.tool_output_guardrails
+                                        and latest_wal.state != "BLOCKED"
+                                    ):
+                                        replay_eval = await self._evaluate_tool_output_guardrails(
+                                            ctx=ctx,
+                                            call=call,
+                                            spec=spec,
+                                            output=output,
+                                        )
+                                        output = self._finalize_tool_output_guardrails(
+                                            ctx=ctx,
+                                            call=call,
+                                            eval_result=replay_eval,
+                                            event_sink=event_sink,
+                                            parent_run_id=parent_run_id,
+                                        )
+                                    snapshot.messages.append(
+                                        Message(
+                                            role="tool",
+                                            name=call.name,
+                                            tool_call_id=call.id,
+                                            content=output,
+                                        )
+                                    )
+                                    resolved_keys.add(pending.execution_key)
+                                    self._emit_trace(
+                                        run_id=snapshot.run_id,
+                                        parent_run_id=parent_run_id,
+                                        event_type="wal_tool_replayed",
+                                        turn_index=turn_index,
+                                        agent=active_agent.name,
+                                        data={
+                                            "execution_key": pending.execution_key,
+                                            "tool": call.name,
+                                            "tool_call_id": call.id,
+                                            "wal_state": latest_wal.state,
+                                        },
+                                    )
+                                    self._emit_trace(
+                                        run_id=snapshot.run_id,
+                                        parent_run_id=parent_run_id,
+                                        event_type="approval_resolved",
+                                        turn_index=turn_index,
+                                        agent=active_agent.name,
+                                        data={
+                                            "execution_key": pending.execution_key,
+                                            "tool": call.name,
+                                            "tool_call_id": call.id,
+                                            "decision": "approve",
+                                            "reason": resolution.reason,
+                                            "replayed_from_wal": True,
+                                        },
+                                    )
+                                    if event_sink is not None:
+                                        event_sink(
+                                            StreamEvent(
+                                                kind="tool_call_output",
+                                                turn_index=turn_index,
+                                                agent=active_agent.name,
+                                                tool_call=call,
+                                                tool_output=output,
+                                            )
+                                        )
+                                    continue
+                                raise UserError(
+                                    f"Tool execution '{pending.execution_key}' is already being "
+                                    "executed concurrently."
+                                )
+                        else:
+                            await self._record_tool_pending(
+                                snapshot=snapshot,
+                                turn_index=turn_index,
+                                call=call,
+                                spec=spec,
+                            )
+
                     # 跳过已通过的前置 tool_guardrails，避免重复触发 pause 死循环；仍受超时、输出护栏与 after_tool 保护
                     raw_output, elapsed_ms, is_error, timed_out, error_type = (
                         await self._invoke_tool_with_timeout(
@@ -1372,23 +1688,33 @@ class Runner:
                             event_sink=event_sink,
                         )
                     )
-                    wal_final_state: ToolExecState = "FAILED" if is_error else "SUCCEEDED"
-                    await self._update_tool_state(
-                        execution_key=pending.execution_key,
-                        state=wal_final_state,
-                        result_text=raw_output,
-                    )
-                    output = await self._apply_tool_output_guardrails(
+                    # 先纯计算输出护栏，确保未脱敏原文零触盘 WAL
+                    eval_result = await self._evaluate_tool_output_guardrails(
                         ctx=ctx,
                         call=call,
                         spec=spec,
                         output=raw_output,
+                    )
+                    wal_final_state: ToolExecState = (
+                        "BLOCKED"
+                        if eval_result.hard_blocked
+                        else ("FAILED" if is_error else "SUCCEEDED")
+                    )
+                    await self._update_tool_state(
+                        execution_key=pending.execution_key,
+                        state=wal_final_state,
+                        result_text=eval_result.output,
+                    )
+                    output = self._finalize_tool_output_guardrails(
+                        ctx=ctx,
+                        call=call,
+                        eval_result=eval_result,
                         event_sink=event_sink,
                         parent_run_id=parent_run_id,
                     )
                     output = await self._middleware_chain.run_after_tool(ctx, call, output)
                     ref_id = extract_offload_ref_id(output)
-                    if output != raw_output or ref_id is not None:
+                    if output != eval_result.output or ref_id is not None:
                         await self._update_tool_state(
                             execution_key=pending.execution_key,
                             state=wal_final_state,
@@ -1819,6 +2145,24 @@ class Runner:
                     )
                 elif action.kind == "replay_wal":
                     replay_text = action.replay_text or ""
+                    if (
+                        active_agent.tool_output_guardrails
+                        and action.wal_state != "BLOCKED"
+                        and action.spec is not None
+                    ):
+                        replay_eval = await self._evaluate_tool_output_guardrails(
+                            ctx=ctx,
+                            call=action.call,
+                            spec=action.spec,
+                            output=replay_text,
+                        )
+                        replay_text = self._finalize_tool_output_guardrails(
+                            ctx=ctx,
+                            call=action.call,
+                            eval_result=replay_eval,
+                            event_sink=event_sink,
+                            parent_run_id=parent_run_id,
+                        )
                     tool_outputs_by_index[action.index] = (action.call, replay_text)
                     self._emit_trace(
                         run_id=snapshot.run_id,
@@ -1907,14 +2251,15 @@ class Runner:
                     assert action.handoff is not None
                     handoff_actions.append((action.index, action.call, action.handoff))
 
-            # 安全补跑需重新执行的工具（遵循相同预处理 -> read_only 并发 / 非只读串行 -> 后置治理管线）
+            # 安全补跑需重新执行的工具（遇 paused 冻结后续非只读 -> 原序读写屏障分段 -> 后置治理）
             if rerun_actions:
                 rerun_slots: list[tuple[_ToolSlot, bool]] = [
                     (_ToolSlot(index=idx, call=call, spec=spec), had_pending)
                     for idx, call, spec, had_pending in rerun_actions
                 ]
-                read_only_batch: list[_ToolSlot] = []
-                serial_batch: list[_ToolSlot] = []
+                first_paused_tool: str | None = (
+                    pending_by_index[min(pending_by_index)].tool_name if pending_by_index else None
+                )
 
                 for slot, _ in rerun_slots:
                     if cancel_event is not None and cancel_event.is_set():
@@ -1929,6 +2274,8 @@ class Runner:
                         if not decision.tripwire:
                             continue
                         if decision.metadata.get("action") == "pause":
+                            if first_paused_tool is None:
+                                first_paused_tool = slot.call.name
                             pending_by_index[slot.index] = PendingApproval(
                                 execution_key=make_execution_key(
                                     snapshot.run_id, turn_index, slot.call.id
@@ -1977,11 +2324,25 @@ class Runner:
                         )
                         break
 
-                    if slot.state == "pending_exec":
-                        if slot.spec.risk == "read_only":
-                            read_only_batch.append(slot)
-                        else:
-                            serial_batch.append(slot)
+                    if (
+                        slot.state == "pending_exec"
+                        and first_paused_tool is not None
+                        and slot.spec.risk != "read_only"
+                    ):
+                        pending_by_index[slot.index] = PendingApproval(
+                            execution_key=make_execution_key(
+                                snapshot.run_id, turn_index, slot.call.id
+                            ),
+                            tool_call_id=slot.call.id,
+                            tool_name=slot.call.name,
+                            arguments_json=slot.call.arguments_json,
+                            kind="approval",
+                            reason=(
+                                f"Deferred due to prior paused tool '{first_paused_tool}' "
+                                f"in turn {turn_index}."
+                            ),
+                        )
+                        slot.state = "paused"
 
                 async def _exec_rerun_slot(slot: _ToolSlot) -> None:
                     if cancel_event is not None and cancel_event.is_set():
@@ -2004,22 +2365,37 @@ class Runner:
                             event_sink=event_sink,
                         )
                     )
+                    eval_result = await self._evaluate_tool_output_guardrails(
+                        ctx=ctx,
+                        call=slot.call,
+                        spec=slot.spec,
+                        output=output,
+                    )
+                    wal_state: ToolExecState = (
+                        "BLOCKED"
+                        if eval_result.hard_blocked
+                        else ("FAILED" if is_error else "SUCCEEDED")
+                    )
                     await self._update_tool_state(
                         execution_key=exec_key,
-                        state="FAILED" if is_error else "SUCCEEDED",
-                        result_text=output,
+                        state=wal_state,
+                        result_text=eval_result.output,
                     )
                     slot.state = "executed"
-                    slot.output = output
+                    slot.output = eval_result.output
+                    slot.output_eval = eval_result
                     slot.elapsed_ms = elapsed_ms
                     slot.is_error = is_error
                     slot.timed_out = timed_out
                     slot.error_type = error_type
 
-                if read_only_batch:
-                    await asyncio.gather(*(_exec_rerun_slot(slot) for slot in read_only_batch))
-                for slot in serial_batch:
-                    await _exec_rerun_slot(slot)
+                for is_concurrent, segment in _build_execution_segments(
+                    [slot for slot, _ in rerun_slots]
+                ):
+                    if is_concurrent:
+                        await asyncio.gather(*(_exec_rerun_slot(slot) for slot in segment))
+                    else:
+                        await _exec_rerun_slot(segment[0])
 
                 for slot, had_pending in rerun_slots:
                     if slot.state == "paused":
@@ -2042,22 +2418,26 @@ class Runner:
                             )
                         continue
 
-                    raw_output = slot.output
-                    output = await self._apply_tool_output_guardrails(
+                    assert slot.output_eval is not None
+                    wal_state_final: ToolExecState = (
+                        "BLOCKED"
+                        if slot.output_eval.hard_blocked
+                        else ("FAILED" if slot.is_error else "SUCCEEDED")
+                    )
+                    output = self._finalize_tool_output_guardrails(
                         ctx=ctx,
                         call=slot.call,
-                        spec=slot.spec,
-                        output=raw_output,
+                        eval_result=slot.output_eval,
                         event_sink=event_sink,
                         parent_run_id=parent_run_id,
                     )
                     output = await self._middleware_chain.run_after_tool(ctx, slot.call, output)
                     exec_key = make_execution_key(snapshot.run_id, turn_index, slot.call.id)
                     ref_id = extract_offload_ref_id(output)
-                    if output != raw_output or ref_id is not None:
+                    if output != slot.output_eval.output or ref_id is not None:
                         await self._update_tool_state(
                             execution_key=exec_key,
-                            state="FAILED" if slot.is_error else "SUCCEEDED",
+                            state=wal_state_final,
                             result_text=output,
                             offload_ref_id=ref_id,
                         )
@@ -2421,375 +2801,506 @@ class Runner:
             data={"subagent_depth": snapshot.subagent_depth, "model": active_agent.model},
         )
 
+        if config.max_duration_sec is not None and config.max_duration_sec <= 0:
+            raise UserError(
+                f"RunConfig.max_duration_sec must be > 0, got {config.max_duration_sec}."
+            )
+
         try:
-            # 初始检查点：保底应对首轮流中崩溃，使 run_id 立即可被恢复查询
-            if save_initial_snapshot:
-                await self._save_snapshot_if_enabled(snapshot)
+            async with (
+                asyncio.timeout(config.max_duration_sec)
+                if config.max_duration_sec is not None
+                else contextlib.nullcontext()
+            ):
+                # 初始检查点：保底应对首轮流中崩溃，使 run_id 立即可被恢复查询
+                if save_initial_snapshot:
+                    await self._save_snapshot_if_enabled(snapshot)
 
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    snapshot.status = "cancelled"
-                    snapshot.termination_reason = "cancelled_by_event"
-                    break
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        snapshot.status = "cancelled"
+                        snapshot.termination_reason = "cancelled_by_event"
+                        break
 
-                if snapshot.turn_count >= config.max_turns:
-                    snapshot.status = "failed"
-                    snapshot.termination_reason = f"max_turns_exceeded:{config.max_turns}"
-                    if self._raise_on_limit:
-                        await self._save_snapshot_if_enabled(snapshot)
-                        raise MaxTurnsExceeded(
-                            f"Run '{snapshot.run_id}' exceeded max_turns={config.max_turns}."
-                        )
-                    break
-
-                # 每轮调用模型前编译当前 active_agent.output_type，非法类型立即 Fail-Fast 抛 UserError
-                if active_agent.output_type is None:
-                    compiled_output_type = None
-                    output_schema = None
-                elif active_agent.output_type is not compiled_output_type or output_schema is None:
-                    output_schema = build_output_schema(active_agent.output_type)
-                    compiled_output_type = active_agent.output_type
-
-                snapshot.turn_count += 1
-                snapshot.active_agent = active_agent.name
-                turn_index = snapshot.turn_count
-                # 从 snapshot 继承上次压缩轮次，避免每轮新建 TurnContext 冲掉冷却状态
-                ctx = TurnContext(
-                    snapshot=snapshot,
-                    agent=active_agent,
-                    config=config,
-                    last_compact_turn=snapshot.last_compact_turn,
-                    user_context=user_context,
-                    cancel_event=cancel_event,
-                )
-
-                try:
-                    self._emit_trace(
-                        run_id=snapshot.run_id,
-                        parent_run_id=parent_run_id,
-                        event_type="turn_start",
-                        turn_index=turn_index,
-                        agent=active_agent.name,
-                    )
-                    if event_sink is not None:
-                        event_sink(
-                            StreamEvent(
-                                kind="turn_start",
-                                turn_index=turn_index,
-                                agent=active_agent.name,
-                            )
-                        )
-
-                    # 7. 输入护栏：blocking 先置短路（零模型调用），parallel 留待第 9 步与模型流竞态并发
-                    parallel_input_guardrails: list[InputGuardrail] = []
-                    input_text = ""
-                    if should_run_input_guardrails:
-                        should_run_input_guardrails = False
-                        if active_agent.input_guardrails:
-                            input_text = _extract_latest_user_text(snapshot.messages)
-                            blocking_guardrails: list[InputGuardrail] = []
-                            for gr in active_agent.input_guardrails:
-                                if gr.mode == "blocking":
-                                    blocking_guardrails.append(gr)
-                                elif gr.mode == "parallel":
-                                    parallel_input_guardrails.append(gr)
-                                else:
-                                    raise UserError(
-                                        f"Invalid input guardrail mode {gr.mode!r} on '{gr.name}'."
-                                    )
-
-                            tripped_blocking = False
-                            for gr in blocking_guardrails:
-                                decision = await gr.check(input_text, snapshot)
-                                if decision.tripwire:
-                                    self._emit_guardrail_tripwire(
-                                        snapshot=snapshot,
-                                        turn_index=turn_index,
-                                        agent_name=active_agent.name,
-                                        stage="input",
-                                        guardrail_name=gr.name,
-                                        decision=decision,
-                                        event_sink=event_sink,
-                                        parent_run_id=parent_run_id,
-                                        extra_data={"mode": "blocking"},
-                                    )
-                                    snapshot.status = "tripped"
-                                    snapshot.termination_reason = (
-                                        f"input_guardrail:{gr.name}:{decision.reason}"
-                                        if decision.reason
-                                        else f"input_guardrail:{gr.name}"
-                                    )
-                                    if self._raise_on_guardrail:
-                                        raise GuardrailTripwireTriggered(
-                                            gr.name, "input", decision.reason
-                                        )
-                                    tripped_blocking = True
-                                    break
-                            if tripped_blocking:
-                                break
-
-                    # 8. Middleware 正序 before_model（如 TokenBudgetMiddleware 收费前熔断）
-                    ctx = await self._middleware_chain.run_before_model(ctx)
-
-                    # 9. 模型调用（按需与 parallel 输入护栏并发并严格隔离内部取消信号）
-                    if not parallel_input_guardrails:
-                        response = await self._call_model_turn(
-                            ctx=ctx,
-                            output_schema=output_schema,
-                            cancel_event=cancel_event,
-                            event_sink=event_sink,
-                            parent_run_id=parent_run_id,
-                        )
-                        if response is None:
-                            snapshot.status = "cancelled"
-                            snapshot.termination_reason = "cancelled_midstream"
-                            break
-                    else:
-                        response, tripped_parallel = await self._call_model_with_parallel_guardrails(
-                            ctx=ctx,
-                            output_schema=output_schema,
-                            guardrails=parallel_input_guardrails,
-                            input_text=input_text,
-                            cancel_event=cancel_event,
-                            event_sink=event_sink,
-                            parent_run_id=parent_run_id,
-                        )
-                        if tripped_parallel is not None:
-                            tripped_gr, decision = tripped_parallel
-                            self._emit_guardrail_tripwire(
+                    if snapshot.turn_count >= config.max_turns:
+                        snapshot.status = "failed"
+                        snapshot.termination_reason = f"max_turns_exceeded:{config.max_turns}"
+                        if self._raise_on_limit:
+                            await self._save_snapshot_if_enabled(snapshot)
+                            self._emit_run_end(
                                 snapshot=snapshot,
-                                turn_index=turn_index,
+                                t_run_start=t_run_start,
                                 agent_name=active_agent.name,
-                                stage="input",
-                                guardrail_name=tripped_gr.name,
-                                decision=decision,
                                 event_sink=event_sink,
                                 parent_run_id=parent_run_id,
-                                extra_data={"mode": "parallel"},
+                                emit_stream_event=False,
                             )
-                            snapshot.status = "tripped"
-                            snapshot.termination_reason = (
-                                f"input_guardrail:{tripped_gr.name}:{decision.reason}"
-                                if decision.reason
-                                else f"input_guardrail:{tripped_gr.name}"
+                            raise MaxTurnsExceeded(
+                                f"Run '{snapshot.run_id}' exceeded max_turns={config.max_turns}."
                             )
-                            if self._raise_on_guardrail:
-                                raise GuardrailTripwireTriggered(
-                                    tripped_gr.name, "input", decision.reason
-                                )
-                            break
-                        if response is None:
-                            snapshot.status = "cancelled"
-                            snapshot.termination_reason = "cancelled_midstream"
-                            break
+                        break
 
-                    # 10. 累加本轮 Token 账本（置于 after_model 之前确保预算校验精确无重复计费）
-                    snapshot.total_input_tokens += response.usage.prompt_tokens
-                    snapshot.total_output_tokens += response.usage.completion_tokens
-                    snapshot.cached_input_tokens += response.usage.prompt_cache_hit_tokens
+                    # 每轮调用模型前编译当前 active_agent.output_type，非法类型立即 Fail-Fast 抛 UserError
+                    if active_agent.output_type is None:
+                        compiled_output_type = None
+                        output_schema = None
+                    elif active_agent.output_type is not compiled_output_type or output_schema is None:
+                        output_schema = build_output_schema(active_agent.output_type)
+                        compiled_output_type = active_agent.output_type
 
-                    # 11. Middleware 逆序 after_model（置于追加 assistant 消息之前，防超限遗留悬空 tool_calls）
-                    response = await self._middleware_chain.run_after_model(ctx, response)
-
-                    # 12. 原样保留模型文本、tool_calls 与厂商思考链元数据（如 reasoning_content）
-                    msg_meta: dict[str, Any] = {}
-                    if response.reasoning_content:
-                        msg_meta["reasoning_content"] = response.reasoning_content
-                    snapshot.messages.append(
-                        Message(
-                            role="assistant",
-                            content=response.content if response.content else None,
-                            tool_calls=list(response.tool_calls),
-                            metadata=msg_meta,
-                        )
-                    )
-                    # 12b. 检查点 1（Pre-tool Checkpoint）：派发任何工具前落盘，保障工具执行中崩溃可精确续跑
-                    if response.tool_calls:
-                        snapshot.last_compact_turn = ctx.last_compact_turn
-                        await self._save_snapshot_if_enabled(snapshot)
-
-                    # 13. 执行本轮工具调用或 Handoff
-                    next_step = await self._execute_turn_actions(
-                        ctx=ctx,
-                        response=response,
+                    snapshot.turn_count += 1
+                    snapshot.active_agent = active_agent.name
+                    turn_index = snapshot.turn_count
+                    # 从 snapshot 继承上次压缩轮次，避免每轮新建 TurnContext 冲掉冷却状态
+                    ctx = TurnContext(
+                        snapshot=snapshot,
+                        agent=active_agent,
+                        config=config,
+                        last_compact_turn=snapshot.last_compact_turn,
+                        user_context=user_context,
                         cancel_event=cancel_event,
-                        event_sink=event_sink,
-                        parent_run_id=parent_run_id,
+                        token_counter=self._get_token_counter(active_agent.model),
                     )
 
-                    # 14. 发射 turn_end 流事件
-                    if event_sink is not None:
-                        event_sink(
-                            StreamEvent(
-                                kind="turn_end",
-                                turn_index=turn_index,
-                                agent=active_agent.name,
-                                usage=response.usage,
-                            )
-                        )
-
-                    # 15. 状态转移分支
-                    if isinstance(next_step, _NextStepPaused):
-                        snapshot.pending_approvals.extend(next_step.pending)
-                        pause_reason = (
-                            f"pending_approval:{','.join(p.tool_name for p in next_step.pending)}"
-                        )
-                        snapshot.status = "paused"
-                        snapshot.termination_reason = pause_reason
-                        snapshot.last_compact_turn = ctx.last_compact_turn
-                        await self._save_snapshot_if_enabled(snapshot)
-                        terminal_saved = True
+                    try:
                         self._emit_trace(
                             run_id=snapshot.run_id,
                             parent_run_id=parent_run_id,
-                            event_type="paused",
+                            event_type="turn_start",
                             turn_index=turn_index,
                             agent=active_agent.name,
-                            data={
-                                "pending_count": len(snapshot.pending_approvals),
-                                "pending_keys": [p.execution_key for p in snapshot.pending_approvals],
-                                "tools": [p.tool_name for p in snapshot.pending_approvals],
-                                "reason": pause_reason,
-                            },
                         )
                         if event_sink is not None:
                             event_sink(
                                 StreamEvent(
-                                    kind="paused",
+                                    kind="turn_start",
                                     turn_index=turn_index,
                                     agent=active_agent.name,
-                                    reason=pause_reason,
-                                    snapshot=snapshot,
                                 )
                             )
-                        break
 
-                    if isinstance(next_step, _NextStepFinalOutput):
-                        parsed_output: Any = None
-                        if output_schema is not None:
-                            try:
-                                parsed_output = output_schema.validate_text(next_step.output)
-                            except OutputValidationError as exc:
-                                err_text = str(exc)
-                                if validation_retries < config.max_output_validation_retries:
-                                    validation_retries += 1
-                                    snapshot.messages.append(
-                                        Message(
-                                            role="user",
-                                            content=output_schema.build_retry_feedback(err_text),
+                        # 7. 输入护栏：blocking 先置短路（零模型调用），parallel 留待第 9 步与模型流竞态并发
+                        parallel_input_guardrails: list[InputGuardrail] = []
+                        input_text = ""
+                        if should_run_input_guardrails:
+                            should_run_input_guardrails = False
+                            if active_agent.input_guardrails:
+                                input_text = _extract_latest_user_text(snapshot.messages)
+                                blocking_guardrails: list[InputGuardrail] = []
+                                for gr in active_agent.input_guardrails:
+                                    if gr.mode == "blocking":
+                                        blocking_guardrails.append(gr)
+                                    elif gr.mode == "parallel":
+                                        parallel_input_guardrails.append(gr)
+                                    else:
+                                        raise UserError(
+                                            f"Invalid input guardrail mode {gr.mode!r} on '{gr.name}'."
                                         )
+
+                                tripped_blocking = False
+                                for gr in blocking_guardrails:
+                                    decision = await gr.check(input_text, snapshot)
+                                    if decision.tripwire:
+                                        self._emit_guardrail_tripwire(
+                                            snapshot=snapshot,
+                                            turn_index=turn_index,
+                                            agent_name=active_agent.name,
+                                            stage="input",
+                                            guardrail_name=gr.name,
+                                            decision=decision,
+                                            event_sink=event_sink,
+                                            parent_run_id=parent_run_id,
+                                            extra_data={"mode": "blocking"},
+                                        )
+                                        snapshot.status = "tripped"
+                                        snapshot.termination_reason = (
+                                            f"input_guardrail:{gr.name}:{decision.reason}"
+                                            if decision.reason
+                                            else f"input_guardrail:{gr.name}"
+                                        )
+                                        if self._raise_on_guardrail:
+                                            raise GuardrailTripwireTriggered(
+                                                gr.name, "input", decision.reason
+                                            )
+                                        tripped_blocking = True
+                                        break
+                                if tripped_blocking:
+                                    break
+
+                        # 8. Middleware 正序 before_model（如 TokenBudgetMiddleware 收费前熔断）
+                        ctx = await self._middleware_chain.run_before_model(ctx)
+
+                        # 9. 模型调用（按需对 output_type / output_guardrails 启用回合级缓冲，防先吐字后拦截）
+                        should_buffer_turn_text = event_sink is not None and (
+                            output_schema is not None
+                            or (
+                                bool(active_agent.output_guardrails)
+                                and self._buffer_stream_on_output_guardrail
+                            )
+                        )
+                        turn_buffered_events: list[StreamEvent] = []
+                        turn_buffer_flushed = False
+                        model_event_sink: _EventSink | None = (
+                            turn_buffered_events.append if should_buffer_turn_text else event_sink
+                        )
+
+                        def _flush_turn_buffered_events(
+                            buf: list[StreamEvent] = turn_buffered_events,
+                            sink: _EventSink | None = event_sink,
+                        ) -> None:
+                            nonlocal turn_buffer_flushed
+                            if turn_buffer_flushed or sink is None:
+                                return
+                            turn_buffer_flushed = True
+                            for buffered_ev in buf:
+                                sink(buffered_ev)
+                            buf.clear()
+
+                        if not parallel_input_guardrails:
+                            response = await self._call_model_turn(
+                                ctx=ctx,
+                                output_schema=output_schema,
+                                cancel_event=cancel_event,
+                                event_sink=model_event_sink,
+                                parent_run_id=parent_run_id,
+                            )
+                            if response is None:
+                                snapshot.status = "cancelled"
+                                snapshot.termination_reason = "cancelled_midstream"
+                                break
+                        else:
+                            response, tripped_parallel = await self._call_model_with_parallel_guardrails(
+                                ctx=ctx,
+                                output_schema=output_schema,
+                                guardrails=parallel_input_guardrails,
+                                input_text=input_text,
+                                cancel_event=cancel_event,
+                                event_sink=model_event_sink,
+                                parent_run_id=parent_run_id,
+                            )
+                            if tripped_parallel is not None:
+                                tripped_gr, decision = tripped_parallel
+                                self._emit_guardrail_tripwire(
+                                    snapshot=snapshot,
+                                    turn_index=turn_index,
+                                    agent_name=active_agent.name,
+                                    stage="input",
+                                    guardrail_name=tripped_gr.name,
+                                    decision=decision,
+                                    event_sink=event_sink,
+                                    parent_run_id=parent_run_id,
+                                    extra_data={"mode": "parallel"},
+                                )
+                                snapshot.status = "tripped"
+                                snapshot.termination_reason = (
+                                    f"input_guardrail:{tripped_gr.name}:{decision.reason}"
+                                    if decision.reason
+                                    else f"input_guardrail:{tripped_gr.name}"
+                                )
+                                if self._raise_on_guardrail:
+                                    raise GuardrailTripwireTriggered(
+                                        tripped_gr.name, "input", decision.reason
                                     )
+                                break
+                            if response is None:
+                                snapshot.status = "cancelled"
+                                snapshot.termination_reason = "cancelled_midstream"
+                                break
+
+                        # 10. 累加本轮 Token 账本（置于 after_model 之前确保预算校验精确无重复计费）
+                        snapshot.total_input_tokens += response.usage.prompt_tokens
+                        snapshot.total_output_tokens += response.usage.completion_tokens
+                        snapshot.cached_input_tokens += response.usage.prompt_cache_hit_tokens
+
+                        # 11. Middleware 逆序 after_model（置于追加 assistant 消息之前，防超限遗留悬空 tool_calls）
+                        response = await self._middleware_chain.run_after_model(ctx, response)
+
+                        # 12. 原样保留模型文本、tool_calls 与厂商思考链元数据（如 reasoning_content）
+                        msg_meta: dict[str, Any] = {}
+                        if response.reasoning_content:
+                            msg_meta["reasoning_content"] = response.reasoning_content
+                        snapshot.messages.append(
+                            Message(
+                                role="assistant",
+                                content=response.content if response.content else None,
+                                tool_calls=list(response.tool_calls),
+                                metadata=msg_meta,
+                            )
+                        )
+                        # 12b. 检查点 1（Pre-tool Checkpoint）：派发任何工具前落盘，保障工具执行中崩溃可精确续跑
+                        if response.tool_calls:
+                            snapshot.last_compact_turn = ctx.last_compact_turn
+                            await self._save_snapshot_if_enabled(snapshot)
+                            if should_buffer_turn_text:
+                                _flush_turn_buffered_events()
+
+                        # 13. 执行本轮工具调用或 Handoff
+                        next_step = await self._execute_turn_actions(
+                            ctx=ctx,
+                            response=response,
+                            cancel_event=cancel_event,
+                            event_sink=event_sink,
+                            parent_run_id=parent_run_id,
+                        )
+
+                        # 14. 非最终文本分支立即发射 turn_end；最终文本分支待校验与输出护栏通过后再发射
+                        if not isinstance(next_step, _NextStepFinalOutput) and event_sink is not None:
+                            event_sink(
+                                StreamEvent(
+                                    kind="turn_end",
+                                    turn_index=turn_index,
+                                    agent=active_agent.name,
+                                    usage=response.usage,
+                                )
+                            )
+
+                        # 15. 状态转移分支
+                        if isinstance(next_step, _NextStepPaused):
+                            snapshot.pending_approvals.extend(next_step.pending)
+                            pause_reason = (
+                                f"pending_approval:{','.join(p.tool_name for p in next_step.pending)}"
+                            )
+                            snapshot.status = "paused"
+                            snapshot.termination_reason = pause_reason
+                            snapshot.last_compact_turn = ctx.last_compact_turn
+                            await self._save_snapshot_if_enabled(snapshot)
+                            terminal_saved = True
+                            self._emit_trace(
+                                run_id=snapshot.run_id,
+                                parent_run_id=parent_run_id,
+                                event_type="paused",
+                                turn_index=turn_index,
+                                agent=active_agent.name,
+                                data={
+                                    "pending_count": len(snapshot.pending_approvals),
+                                    "pending_keys": [p.execution_key for p in snapshot.pending_approvals],
+                                    "tools": [p.tool_name for p in snapshot.pending_approvals],
+                                    "reason": pause_reason,
+                                },
+                            )
+                            if event_sink is not None:
+                                event_sink(
+                                    StreamEvent(
+                                        kind="paused",
+                                        turn_index=turn_index,
+                                        agent=active_agent.name,
+                                        reason=pause_reason,
+                                        snapshot=snapshot,
+                                    )
+                                )
+                            break
+
+                        if isinstance(next_step, _NextStepFinalOutput):
+                            parsed_output: Any = None
+                            if output_schema is not None:
+                                try:
+                                    parsed_output = output_schema.validate_text(next_step.output)
+                                except OutputValidationError as exc:
+                                    err_text = str(exc)
+                                    if validation_retries < config.max_output_validation_retries:
+                                        validation_retries += 1
+                                        snapshot.messages.append(
+                                            Message(
+                                                role="user",
+                                                content=output_schema.build_retry_feedback(err_text),
+                                            )
+                                        )
+                                        self._emit_trace(
+                                            run_id=snapshot.run_id,
+                                            parent_run_id=parent_run_id,
+                                            event_type="output_validation_retry",
+                                            turn_index=turn_index,
+                                            agent=active_agent.name,
+                                            data={
+                                                "retry": validation_retries,
+                                                "max_retries": config.max_output_validation_retries,
+                                                "output_type": output_schema.name,
+                                                "error": err_text[:500],
+                                            },
+                                        )
+                                        if event_sink is not None:
+                                            event_sink(
+                                                StreamEvent(
+                                                    kind="turn_end",
+                                                    turn_index=turn_index,
+                                                    agent=active_agent.name,
+                                                    usage=response.usage,
+                                                )
+                                            )
+                                        snapshot.last_compact_turn = ctx.last_compact_turn
+                                        await self._save_snapshot_if_enabled(snapshot)
+                                        continue
+
+                                    snapshot.status = "failed"
+                                    snapshot.termination_reason = "output_validation_failed"
+                                    snapshot.last_compact_turn = ctx.last_compact_turn
                                     self._emit_trace(
                                         run_id=snapshot.run_id,
                                         parent_run_id=parent_run_id,
-                                        event_type="output_validation_retry",
+                                        event_type="output_validation_failed",
                                         turn_index=turn_index,
                                         agent=active_agent.name,
                                         data={
-                                            "retry": validation_retries,
+                                            "retries": validation_retries,
                                             "max_retries": config.max_output_validation_retries,
                                             "output_type": output_schema.name,
                                             "error": err_text[:500],
                                         },
                                     )
-                                    snapshot.last_compact_turn = ctx.last_compact_turn
-                                    await self._save_snapshot_if_enabled(snapshot)
-                                    continue
+                                    if event_sink is not None:
+                                        event_sink(
+                                            StreamEvent(
+                                                kind="turn_end",
+                                                turn_index=turn_index,
+                                                agent=active_agent.name,
+                                                usage=response.usage,
+                                            )
+                                        )
+                                    if self._raise_on_limit:
+                                        await self._save_snapshot_if_enabled(snapshot)
+                                        self._emit_run_end(
+                                            snapshot=snapshot,
+                                            t_run_start=t_run_start,
+                                            agent_name=active_agent.name,
+                                            event_sink=event_sink,
+                                            parent_run_id=parent_run_id,
+                                            emit_stream_event=False,
+                                        )
+                                        raise OutputValidationError(
+                                            f"Run '{snapshot.run_id}' failed output validation for "
+                                            f"'{output_schema.name}' after {validation_retries} retries: {err_text}"
+                                        ) from exc
+                                    break
 
-                                snapshot.status = "failed"
-                                snapshot.termination_reason = "output_validation_failed"
-                                snapshot.last_compact_turn = ctx.last_compact_turn
-                                self._emit_trace(
-                                    run_id=snapshot.run_id,
-                                    parent_run_id=parent_run_id,
-                                    event_type="output_validation_failed",
-                                    turn_index=turn_index,
-                                    agent=active_agent.name,
-                                    data={
-                                        "retries": validation_retries,
-                                        "max_retries": config.max_output_validation_retries,
-                                        "output_type": output_schema.name,
-                                        "error": err_text[:500],
-                                    },
-                                )
-                                if self._raise_on_limit:
-                                    await self._save_snapshot_if_enabled(snapshot)
-                                    raise OutputValidationError(
-                                        f"Run '{snapshot.run_id}' failed output validation for "
-                                        f"'{output_schema.name}' after {validation_retries} retries: {err_text}"
-                                    ) from exc
-                                break
-
-                        # 最终输出护栏置于结构化校验通过之后执行，命中即撤回违规回复并清空解析结果
-                        tripped_output = False
-                        for out_gr in active_agent.output_guardrails:
-                            decision = await out_gr.check(next_step.output, snapshot)
-                            if decision.tripwire:
-                                if snapshot.messages and snapshot.messages[-1].role == "assistant":
-                                    snapshot.messages.pop()
-                                snapshot.final_output_parsed = None
-                                snapshot.status = "tripped"
-                                snapshot.termination_reason = (
-                                    f"output_guardrail:{out_gr.name}:{decision.reason}"
-                                    if decision.reason
-                                    else f"output_guardrail:{out_gr.name}"
-                                )
-                                self._emit_guardrail_tripwire(
-                                    snapshot=snapshot,
-                                    turn_index=turn_index,
-                                    agent_name=active_agent.name,
-                                    stage="output",
-                                    guardrail_name=out_gr.name,
-                                    decision=decision,
-                                    event_sink=event_sink,
-                                    parent_run_id=parent_run_id,
-                                )
-                                if self._raise_on_guardrail:
-                                    raise GuardrailTripwireTriggered(
-                                        out_gr.name, "output", decision.reason
+                            # 最终输出护栏置于结构化校验通过之后执行，命中即撤回违规回复并清空解析结果
+                            tripped_output = False
+                            for out_gr in active_agent.output_guardrails:
+                                decision = await out_gr.check(next_step.output, snapshot)
+                                if decision.tripwire:
+                                    if snapshot.messages and snapshot.messages[-1].role == "assistant":
+                                        snapshot.messages.pop()
+                                    snapshot.final_output_parsed = None
+                                    snapshot.status = "tripped"
+                                    snapshot.termination_reason = (
+                                        f"output_guardrail:{out_gr.name}:{decision.reason}"
+                                        if decision.reason
+                                        else f"output_guardrail:{out_gr.name}"
                                     )
-                                tripped_output = True
+                                    self._emit_guardrail_tripwire(
+                                        snapshot=snapshot,
+                                        turn_index=turn_index,
+                                        agent_name=active_agent.name,
+                                        stage="output",
+                                        guardrail_name=out_gr.name,
+                                        decision=decision,
+                                        event_sink=event_sink,
+                                        parent_run_id=parent_run_id,
+                                    )
+                                    if event_sink is not None:
+                                        event_sink(
+                                            StreamEvent(
+                                                kind="turn_end",
+                                                turn_index=turn_index,
+                                                agent=active_agent.name,
+                                                usage=response.usage,
+                                            )
+                                        )
+                                    if self._raise_on_guardrail:
+                                        raise GuardrailTripwireTriggered(
+                                            out_gr.name, "output", decision.reason
+                                        )
+                                    tripped_output = True
+                                    break
+                            if tripped_output:
                                 break
-                        if tripped_output:
+
+                            if should_buffer_turn_text:
+                                _flush_turn_buffered_events()
+                            if event_sink is not None:
+                                event_sink(
+                                    StreamEvent(
+                                        kind="turn_end",
+                                        turn_index=turn_index,
+                                        agent=active_agent.name,
+                                        usage=response.usage,
+                                    )
+                                )
+                            if output_schema is not None:
+                                snapshot.final_output_parsed = parsed_output
+                            snapshot.status = "completed"
+                            snapshot.termination_reason = (
+                                f"final_output:{response.finish_reason}"
+                                if response.finish_reason in ("length", "content_filter")
+                                else "final_output"
+                            )
                             break
 
-                        if output_schema is not None:
-                            snapshot.final_output_parsed = parsed_output
-                        snapshot.status = "completed"
-                        snapshot.termination_reason = "final_output"
-                        break
+                        if isinstance(next_step, _NextStepHandoffLimitReached):
+                            snapshot.status = "failed"
+                            snapshot.termination_reason = f"max_handoffs_exceeded:{config.max_handoffs}"
+                            snapshot.last_compact_turn = ctx.last_compact_turn
+                            if self._raise_on_limit:
+                                await self._save_snapshot_if_enabled(snapshot)
+                                self._emit_run_end(
+                                    snapshot=snapshot,
+                                    t_run_start=t_run_start,
+                                    agent_name=active_agent.name,
+                                    event_sink=event_sink,
+                                    parent_run_id=parent_run_id,
+                                    emit_stream_event=False,
+                                )
+                                raise MaxHandoffsExceeded(
+                                    f"Run '{snapshot.run_id}' exceeded max_handoffs={config.max_handoffs}."
+                                )
+                            break
 
-                    if isinstance(next_step, _NextStepHandoffLimitReached):
-                        snapshot.status = "failed"
-                        snapshot.termination_reason = f"max_handoffs_exceeded:{config.max_handoffs}"
-                        snapshot.last_compact_turn = ctx.last_compact_turn
-                        if self._raise_on_limit:
+                        if isinstance(next_step, _NextStepHandoff):
+                            active_agent = next_step.new_agent
+                            snapshot.active_agent = active_agent.name
+                            validation_retries = 0
+                            should_run_input_guardrails = config.run_handoff_input_guardrails
+                            snapshot.last_compact_turn = ctx.last_compact_turn
                             await self._save_snapshot_if_enabled(snapshot)
-                            raise MaxHandoffsExceeded(
-                                f"Run '{snapshot.run_id}' exceeded max_handoffs={config.max_handoffs}."
-                            )
-                        break
+                            continue
 
-                    if isinstance(next_step, _NextStepHandoff):
-                        active_agent = next_step.new_agent
-                        snapshot.active_agent = active_agent.name
-                        validation_retries = 0
-                        should_run_input_guardrails = config.run_handoff_input_guardrails
+                        # 检查点 2（Post-turn Checkpoint）：本轮工具已全部配对回写，落盘后进入下一轮推理
                         snapshot.last_compact_turn = ctx.last_compact_turn
                         await self._save_snapshot_if_enabled(snapshot)
-                        continue
+                    finally:
+                        # 无论正常完成、工具继续、Handoff、暂停、熔断、取消或异常，均可靠回写压缩轮次
+                        snapshot.last_compact_turn = ctx.last_compact_turn
 
-                    # 检查点 2（Post-turn Checkpoint）：本轮工具已全部配对回写，落盘后进入下一轮推理
-                    snapshot.last_compact_turn = ctx.last_compact_turn
+                # 检查点 3（Terminal Checkpoint）：正常退出循环后的终态（completed/tripped/cancelled/failed）落盘
+                if not terminal_saved:
                     await self._save_snapshot_if_enabled(snapshot)
-                finally:
-                    # 无论正常完成、工具继续、Handoff、暂停、熔断、取消或异常，均可靠回写压缩轮次
-                    snapshot.last_compact_turn = ctx.last_compact_turn
 
-            # 检查点 3（Terminal Checkpoint）：正常退出循环后的终态（completed/tripped/cancelled/failed）落盘
-            if not terminal_saved:
-                await self._save_snapshot_if_enabled(snapshot)
-
+        except TimeoutError as exc:
+            snapshot.status = "failed"
+            snapshot.termination_reason = f"max_duration_exceeded:{config.max_duration_sec}"
+            await self._save_snapshot_if_enabled(snapshot)
+            self._emit_trace(
+                run_id=snapshot.run_id,
+                parent_run_id=parent_run_id,
+                event_type="max_duration_exceeded",
+                turn_index=snapshot.turn_count,
+                agent=active_agent.name,
+                data={
+                    "max_duration_sec": config.max_duration_sec,
+                    "error": str(exc),
+                },
+            )
+            if self._raise_on_limit:
+                self._emit_run_end(
+                    snapshot=snapshot,
+                    t_run_start=t_run_start,
+                    agent_name=active_agent.name,
+                    event_sink=event_sink,
+                    parent_run_id=parent_run_id,
+                    emit_stream_event=False,
+                )
+                raise AgentRuntimeError(
+                    f"Run '{snapshot.run_id}' exceeded max_duration_sec={config.max_duration_sec}."
+                ) from exc
         except TokenBudgetExceeded as exc:
             snapshot.status = "failed"
             snapshot.termination_reason = f"token_budget_exceeded:{exc}"
@@ -2869,6 +3380,22 @@ class Runner:
                 emit_stream_event=False,
             )
             raise
+        except Exception as exc:
+            unrecoverable, reason = _is_unrecoverable_error(exc)
+            if unrecoverable:
+                snapshot.status = "failed"
+                snapshot.termination_reason = reason
+                with contextlib.suppress(Exception):
+                    await self._save_snapshot_if_enabled(snapshot)
+                self._emit_run_end(
+                    snapshot=snapshot,
+                    t_run_start=t_run_start,
+                    agent_name=active_agent.name,
+                    event_sink=event_sink,
+                    parent_run_id=parent_run_id,
+                    emit_stream_event=False,
+                )
+            raise
         finally:
             # 任意退出路径 100% 释放按 run_id 索引的中间件运行态，确保高并发零泄漏
             await self._middleware_chain.cleanup_run(snapshot.run_id)
@@ -2910,13 +3437,34 @@ class Runner:
         """
         # 仅属于本轮 parallel 护栏的内部取消信号，绝不污染调用方外部 cancel_event
         guardrail_cancel_event = asyncio.Event()
+        buffered_events: list[StreamEvent] = []
+        gate_open = event_sink is None
+        passed_gr_tasks: set[asyncio.Task[GuardrailDecision]] = set()
+
+        def _gated_sink(ev: StreamEvent) -> None:
+            if event_sink is None:
+                return
+            if gate_open:
+                event_sink(ev)
+            else:
+                buffered_events.append(ev)
+
+        def _open_gate_and_flush() -> None:
+            nonlocal gate_open
+            if gate_open or event_sink is None:
+                return
+            gate_open = True
+            for buffered_ev in buffered_events:
+                event_sink(buffered_ev)
+            buffered_events.clear()
+
         model_task: asyncio.Task[ModelResponse | None] = asyncio.create_task(
             self._call_model_turn(
                 ctx=ctx,
                 output_schema=output_schema,
                 cancel_event=cancel_event,
                 internal_cancel_event=guardrail_cancel_event,
-                event_sink=event_sink,
+                event_sink=_gated_sink if event_sink is not None else None,
                 parent_run_id=parent_run_id,
             )
         )
@@ -2941,7 +3489,12 @@ class Runner:
                     decision = gr_task.result()
                     if decision.tripwire:
                         guardrail_cancel_event.set()
+                        buffered_events.clear()
                         return None, (gr, decision)
+                    passed_gr_tasks.add(gr_task)
+
+                if len(passed_gr_tasks) == len(gr_tasks_ordered):
+                    _open_gate_and_flush()
 
                 if model_task in done:
                     model_exc = model_task.exception()
@@ -2950,8 +3503,10 @@ class Runner:
                     model_response = model_task.result()
                     if model_response is None:
                         # 所有已结束护栏均未命中且模型流被取消 -> 判定为外部取消，回收剩余护栏
+                        buffered_events.clear()
                         return None, None
                     # 模型先完成但仍有护栏未完：继续等待剩余护栏全部通过，防安全绕过
+            _open_gate_and_flush()
             return model_response, None
         finally:
             if not model_task.done():
@@ -3005,7 +3560,11 @@ class Runner:
             else:
                 schema_prompt_suffix = output_schema.build_prompt_instruction()
 
-        system_prompt = await _resolve_instructions(agent, ctx)
+        if ctx.resolved_system_prompt is not None:
+            system_prompt = ctx.resolved_system_prompt
+        else:
+            system_prompt = await _resolve_instructions(agent, ctx)
+            ctx.resolved_system_prompt = system_prompt
         if schema_prompt_suffix:
             system_prompt = (
                 f"{system_prompt}\n\n{schema_prompt_suffix}"
@@ -3030,18 +3589,31 @@ class Runner:
             # 按 OpenAI tool_call index 聚合流式工具调用分片（id / name / arguments / extra_content）
             tc_slots: dict[int, dict[str, Any]] = {}
             usage = TokenUsage()
+            observed_finish_reason: str | None = None
 
-            stream = self._provider.stream(
-                request_messages,
-                tool_schemas,
-                agent.model,
-                temperature=agent.temperature,
-                response_format=response_format,
-            )
+            if agent.max_output_tokens is not None:
+                stream: AsyncIterator[ModelChunk] = cast(Any, self._provider).stream(
+                    request_messages,
+                    tool_schemas,
+                    agent.model,
+                    temperature=agent.temperature,
+                    response_format=response_format,
+                    max_tokens=agent.max_output_tokens,
+                )
+            else:
+                stream = self._provider.stream(
+                    request_messages,
+                    tool_schemas,
+                    agent.model,
+                    temperature=agent.temperature,
+                    response_format=response_format,
+                )
             try:
                 async for chunk in stream:
                     if first_chunk_t is None and chunk.kind in ("text_delta", "tool_call_delta"):
                         first_chunk_t = time.perf_counter()
+                    if chunk.finish_reason:
+                        observed_finish_reason = chunk.finish_reason
                     self._apply_chunk(
                         chunk=chunk,
                         text_parts=text_parts,
@@ -3064,7 +3636,7 @@ class Runner:
             tool_calls = _finalize_tool_calls(tc_slots)
             now = time.perf_counter()
             ttft_ms = (first_chunk_t - t0) * 1000.0 if first_chunk_t is not None else 0.0
-            finish_reason = "tool_calls" if tool_calls else "stop"
+            finish_reason = observed_finish_reason or ("tool_calls" if tool_calls else "stop")
             return ModelResponse(
                 content="".join(text_parts),
                 tool_calls=tool_calls,
@@ -3204,7 +3776,7 @@ class Runner:
                 spec.handler(call.arguments, ctx),
                 timeout=ctx.config.tool_timeout_sec,
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, TokenBudgetExceeded, GuardrailTripwireTriggered):
             raise
         except TimeoutError:
             timed_out = True
@@ -3225,6 +3797,83 @@ class Runner:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return output, elapsed_ms, is_error, timed_out, error_type
 
+    async def _evaluate_tool_output_guardrails(
+        self,
+        *,
+        ctx: TurnContext,
+        call: ToolCall,
+        spec: ToolSpec,
+        output: str,
+    ) -> _ToolOutputEvalResult:
+        """纯计算执行 `agent.tool_output_guardrails`（零流/Trace 副作用），供 WAL 落盘前调用。"""
+        snapshot = ctx.snapshot
+        current = output
+        trips: list[_ToolOutputTripRecord] = []
+        hard_blocked = False
+        raise_exc: GuardrailTripwireTriggered | None = None
+
+        for gr in ctx.agent.tool_output_guardrails:
+            decision = await gr.check(call, spec, current, snapshot)
+            if not decision.tripwire:
+                continue
+            trips.append(_ToolOutputTripRecord(guardrail_name=gr.name, decision=decision))
+            block_text = (
+                f"Tool output blocked by guardrail '{gr.name}': {decision.reason}"
+                if decision.reason
+                else f"Tool output blocked by guardrail '{gr.name}'."
+            )
+            if self._raise_on_guardrail:
+                raise_exc = GuardrailTripwireTriggered(gr.name, "tool_output", decision.reason)
+                current = block_text
+                hard_blocked = True
+                break
+            redacted = decision.metadata.get("redacted_output")
+            if isinstance(redacted, str):
+                # 脱敏模式：用脱敏文本继续喂给后续 tool_output_guardrails，支持多规则串联
+                current = redacted
+                continue
+            # 阻断模式：替换为安全阻断文案并短路，防止敏感信息落盘或回流上下文
+            current = block_text
+            hard_blocked = True
+            break
+
+        return _ToolOutputEvalResult(
+            output=current,
+            trips=tuple(trips),
+            hard_blocked=hard_blocked,
+            raise_exc=raise_exc,
+        )
+
+    def _finalize_tool_output_guardrails(
+        self,
+        *,
+        ctx: TurnContext,
+        call: ToolCall,
+        eval_result: _ToolOutputEvalResult,
+        event_sink: _EventSink | None,
+        parent_run_id: str | None,
+    ) -> str:
+        """按 0..N-1 确定性顺序补发 `tool_output` 护栏命中事件，并在严格模式下抛出异常。"""
+        snapshot = ctx.snapshot
+        turn_index = snapshot.turn_count
+        agent_name = ctx.agent.name
+        for trip in eval_result.trips:
+            self._emit_guardrail_tripwire(
+                snapshot=snapshot,
+                turn_index=turn_index,
+                agent_name=agent_name,
+                stage="tool_output",
+                guardrail_name=trip.guardrail_name,
+                decision=trip.decision,
+                event_sink=event_sink,
+                parent_run_id=parent_run_id,
+                tool_call=call,
+                extra_data={"tool": call.name, "tool_call_id": call.id},
+            )
+        if eval_result.raise_exc is not None:
+            raise eval_result.raise_exc
+        return eval_result.output
+
     async def _apply_tool_output_guardrails(
         self,
         *,
@@ -3236,41 +3885,19 @@ class Runner:
         parent_run_id: str | None,
     ) -> str:
         """依次执行 `agent.tool_output_guardrails`，支持脱敏串联替换与阻断替换。"""
-        snapshot = ctx.snapshot
-        turn_index = snapshot.turn_count
-        agent_name = ctx.agent.name
-        current = output
-
-        for gr in ctx.agent.tool_output_guardrails:
-            decision = await gr.check(call, spec, current, snapshot)
-            if decision.tripwire:
-                self._emit_guardrail_tripwire(
-                    snapshot=snapshot,
-                    turn_index=turn_index,
-                    agent_name=agent_name,
-                    stage="tool_output",
-                    guardrail_name=gr.name,
-                    decision=decision,
-                    event_sink=event_sink,
-                    parent_run_id=parent_run_id,
-                    tool_call=call,
-                    extra_data={"tool": call.name, "tool_call_id": call.id},
-                )
-                if self._raise_on_guardrail:
-                    raise GuardrailTripwireTriggered(gr.name, "tool_output", decision.reason)
-                redacted = decision.metadata.get("redacted_output")
-                if isinstance(redacted, str):
-                    # 脱敏模式：用脱敏文本继续喂给后续 tool_output_guardrails，支持多规则串联
-                    current = redacted
-                    continue
-                # 阻断模式：替换为安全阻断文案并短路，防止敏感信息回流上下文
-                current = (
-                    f"Tool output blocked by guardrail '{gr.name}': {decision.reason}"
-                    if decision.reason
-                    else f"Tool output blocked by guardrail '{gr.name}'."
-                )
-                break
-        return current
+        eval_result = await self._evaluate_tool_output_guardrails(
+            ctx=ctx,
+            call=call,
+            spec=spec,
+            output=output,
+        )
+        return self._finalize_tool_output_guardrails(
+            ctx=ctx,
+            call=call,
+            eval_result=eval_result,
+            event_sink=event_sink,
+            parent_run_id=parent_run_id,
+        )
 
     async def _execute_turn_actions(
         self,
@@ -3442,10 +4069,9 @@ class Runner:
             _ToolSlot(index=idx, call=call, spec=spec) for idx, (call, spec) in enumerate(calls)
         ]
         paused_approvals: list[PendingApproval] = []
-        read_only_batch: list[_ToolSlot] = []
-        serial_batch: list[_ToolSlot] = []
+        first_paused_tool: str | None = None
 
-        # 阶段 1 — 预处理（严格按 0..N-1 原序串行，保证 DoomLoopMiddleware 确定性计数）
+        # 阶段 1 — 预处理（严格按 0..N-1 原序串行，遇首个 paused 后冻结后续所有非只读工具）
         for slot in slots:
             if cancel_event is not None and cancel_event.is_set():
                 slot.state = "skipped"
@@ -3460,6 +4086,8 @@ class Runner:
                 if not decision.tripwire:
                     continue
                 if decision.metadata.get("action") == "pause":
+                    if first_paused_tool is None:
+                        first_paused_tool = slot.call.name
                     paused_approvals.append(
                         PendingApproval(
                             execution_key=make_execution_key(
@@ -3511,13 +4139,29 @@ class Runner:
                 )
                 break
 
-            if slot.state == "pending_exec":
-                if slot.spec.risk == "read_only":
-                    read_only_batch.append(slot)
-                else:
-                    serial_batch.append(slot)
+            if (
+                slot.state == "pending_exec"
+                and first_paused_tool is not None
+                and slot.spec.risk != "read_only"
+            ):
+                paused_approvals.append(
+                    PendingApproval(
+                        execution_key=make_execution_key(
+                            snapshot.run_id, turn_index, slot.call.id
+                        ),
+                        tool_call_id=slot.call.id,
+                        tool_name=slot.call.name,
+                        arguments_json=slot.call.arguments_json,
+                        kind="approval",
+                        reason=(
+                            f"Deferred due to prior paused tool '{first_paused_tool}' "
+                            f"in turn {turn_index}."
+                        ),
+                    )
+                )
+                slot.state = "paused"
 
-        # 阶段 2 — 分级执行与单工具超时：read_only 真并发，其余非只读严格串行防状态竞态
+        # 阶段 2 — 按原序分段屏障执行：连续 read_only 真并发，非只读构成串行屏障；写 WAL 前完成纯计算脱敏/阻断
         async def _exec_slot(slot: _ToolSlot) -> None:
             if cancel_event is not None and cancel_event.is_set():
                 slot.state = "skipped"
@@ -3540,24 +4184,36 @@ class Runner:
                     event_sink=event_sink,
                 )
             )
-            # 即时提交 WAL：保障同轮串行工具 A 完成后工具 B 崩溃时，A 已安全落盘 SUCCEEDED/FAILED
+            eval_result = await self._evaluate_tool_output_guardrails(
+                ctx=ctx,
+                call=slot.call,
+                spec=slot.spec,
+                output=output,
+            )
+            wal_state: ToolExecState = (
+                "BLOCKED"
+                if eval_result.hard_blocked
+                else ("FAILED" if is_error else "SUCCEEDED")
+            )
+            # 即时提交已脱敏/阻断后的安全输出至 WAL，严禁敏感明文触盘
             await self._update_tool_state(
                 execution_key=exec_key,
-                state="FAILED" if is_error else "SUCCEEDED",
-                result_text=output,
+                state=wal_state,
+                result_text=eval_result.output,
             )
             slot.state = "executed"
-            slot.output = output
+            slot.output = eval_result.output
+            slot.output_eval = eval_result
             slot.elapsed_ms = elapsed_ms
             slot.is_error = is_error
             slot.timed_out = timed_out
             slot.error_type = error_type
 
-        if read_only_batch:
-            await asyncio.gather(*(_exec_slot(slot) for slot in read_only_batch))
-
-        for slot in serial_batch:
-            await _exec_slot(slot)
+        for is_concurrent, segment in _build_execution_segments(slots):
+            if is_concurrent:
+                await asyncio.gather(*(_exec_slot(slot) for slot in segment))
+            else:
+                await _exec_slot(segment[0])
 
         # 阶段 3 — 后置治理与按原序回写（严格 0..N-1）
         for slot in slots:
@@ -3619,22 +4275,26 @@ class Runner:
                     )
                 continue
 
-            # 已执行槽位：tool_output_guardrails -> 逆序 after_tool -> 同步脱敏/卸载 WAL -> 回写历史与事件
-            raw_output = slot.output
-            output = await self._apply_tool_output_guardrails(
+            # 已执行槽位：按 0..N-1 补发护栏事件/抛错 -> 逆序 after_tool -> 同步卸载 WAL -> 回写历史与事件
+            assert slot.output_eval is not None
+            wal_state_final: ToolExecState = (
+                "BLOCKED"
+                if slot.output_eval.hard_blocked
+                else ("FAILED" if slot.is_error else "SUCCEEDED")
+            )
+            output = self._finalize_tool_output_guardrails(
                 ctx=ctx,
                 call=slot.call,
-                spec=slot.spec,
-                output=raw_output,
+                eval_result=slot.output_eval,
                 event_sink=event_sink,
                 parent_run_id=parent_run_id,
             )
             output = await self._middleware_chain.run_after_tool(ctx, slot.call, output)
             ref_id = extract_offload_ref_id(output)
-            if output != raw_output or ref_id is not None:
+            if output != slot.output_eval.output or ref_id is not None:
                 await self._update_tool_state(
                     execution_key=make_execution_key(snapshot.run_id, turn_index, slot.call.id),
-                    state="FAILED" if slot.is_error else "SUCCEEDED",
+                    state=wal_state_final,
                     result_text=output,
                     offload_ref_id=ref_id,
                 )

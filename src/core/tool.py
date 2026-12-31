@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
@@ -299,6 +300,7 @@ def function_tool(
     risk: ToolRisk = "read_only",
     idempotency: ToolIdempotency = "idempotent",
     strict_json_schema: bool = True,
+    run_in_thread: bool = True,
 ) -> Callable[[Callable[..., Any]], ToolSpec]: ...
 
 
@@ -310,6 +312,7 @@ def function_tool(
     risk: ToolRisk = "read_only",
     idempotency: ToolIdempotency = "idempotent",#幂等性
     strict_json_schema: bool = True,
+    run_in_thread: bool = True,
 ) -> ToolSpec | Callable[[Callable[..., Any]], ToolSpec]:
     """将同步或异步 Python 函数装饰为带强类型校验的 `ToolSpec`。
 
@@ -343,7 +346,12 @@ def function_tool(
             if schema.takes_context:
                 pos_args = [ctx, *pos_args]
 
-            result = await fn(*pos_args, **kw_args) if is_async else fn(*pos_args, **kw_args)#执行Fn
+            if is_async:
+                result = await fn(*pos_args, **kw_args)#执行Fn
+            elif run_in_thread:
+                result = await asyncio.to_thread(fn, *pos_args, **kw_args)
+            else:
+                result = fn(*pos_args, **kw_args)
             return serialize_tool_output(result)
 
         return ToolSpec(
